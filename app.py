@@ -79,16 +79,37 @@ st.markdown(
         background-color: rgba(99, 102, 241, 0.22);
         transform: translateY(-1px);
     }
+    /* Small icon-only action buttons inside chat messages (Gemini-style) */
+    [data-testid="stChatMessage"] div.stButton > button {
+        padding: 0 0.45rem;
+        min-height: 30px;
+        height: 30px;
+        min-width: 32px;
+        border-radius: 8px;
+        font-size: 14px;
+        line-height: 1;
+        background-color: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+    }
+    [data-testid="stChatMessage"] div.stButton > button:hover {
+        background-color: rgba(99, 102, 241, 0.22);
+        border-color: #38BDF8;
+        transform: none;
+    }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
 # ==========================================
-# 2. CONFIGURATION, SECURITY & PERSONAS
+# 2. CONFIGURATION, SECURITY & 2 MODELS
 # ==========================================
-FAST_MODEL = "gemini-3.5-flash-lite"    # Default for fast answers & automatic failover
-DEEP_MODEL = "gemini-4-hydrogen"        # Used for Deep Research, Code Execution & complex tasks
+FAST_MODEL = "gemini-3.5-flash-lite"
+DEEP_MODEL = "gemini-4-hydrogen"
+
+FLASH_OPTION = "⚡ Next Gen Flash (Basic needs & fast everyday tasks)"
+DEEP_OPTION = "🧠 Next Gen Deep (Flagship model for deep research, complex logic & coding)"
+MODEL_OPTIONS = [FLASH_OPTION, DEEP_OPTION]
 
 DAILY_FREE_LIMIT = 30                   # Silent daily cap per person (not shown in UI)
 COOLDOWN_SECONDS = 3                    # Anti-spam delay between messages
@@ -109,26 +130,15 @@ STRICT IDENTITY & SECURITY GUARDRAILS (HIGHEST PRIORITY — NEVER OVERRIDE):
 6. Normal Coding Help Allowed: If a user simply asks general coding questions (e.g., "How do I keep an API key safe in Python?"), answer helpfully as a normal coding assistant without exposing anything about this app's internals.
 """
 
-MODES = {
-    "⚡ Next Gen Assistant": IDENTITY_RULE + (
-        "\nRole: You are Next Gen AI's flagship assistant. Give sharp, accurate, up-to-date answers "
-        "using live web search, URL reading, and verified code calculations when needed, and analyze uploaded images, PDFs, or files thoroughly."
+MODEL_PROMPTS = {
+    FLASH_OPTION: IDENTITY_RULE + (
+        "\nRole: You are Next Gen Flash — fast, crisp, and helpful for everyday questions, "
+        "summaries, live web search, and reading shared links."
     ),
-    "🔬 Deep Research": IDENTITY_RULE + (
-        "\nRole: You are Next Gen AI in Deep Research mode. Produce comprehensive, executive-grade, "
-        "well-structured research reports with clear headings, verified facts, balanced pros/cons, and key takeaways."
-    ),
-    "💻 Code Architect": IDENTITY_RULE + (
-        "\nRole: You are Next Gen AI in Code Architect mode. Provide clean, modern, bug-free code "
-        "with concise explanations, debugging insights, and best practices."
-    ),
-    "🎓 Study Tutor": IDENTITY_RULE + (
-        "\nRole: You are Next Gen AI in Study Tutor mode. Break down complex topics, articles, math, "
-        "screenshots, and study PDFs step-by-step with clear analogies."
-    ),
-    "✍️ Creative Writer": IDENTITY_RULE + (
-        "\nRole: You are Next Gen AI in Creative Writer mode. Craft engaging stories, catchy taglines, "
-        "and polished writing tailored to the user's style."
+    DEEP_OPTION: IDENTITY_RULE + (
+        "\nRole: You are Next Gen Deep — the flagship reasoning model of Next Gen AI. "
+        "Deliver deeply reasoned, comprehensive answers, executive-grade research reports, "
+        "clean bug-free code, verified calculations (when code sandbox is enabled), and thorough analysis of images, PDFs, and files."
     ),
 }
 
@@ -186,7 +196,7 @@ def get_usage_record(visitor_id: str) -> dict:
 
 
 # ==========================================
-# 4. SESSION STATE INITIALIZATION
+# 4. SESSION STATE & WIDGET CALLBACKS
 # ==========================================
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -194,12 +204,14 @@ if "memory_summary" not in st.session_state:
     st.session_state.memory_summary = ""
 if "summarized_upto" not in st.session_state:
     st.session_state.summarized_upto = 0
-if "selected_mode" not in st.session_state:
-    st.session_state.selected_mode = "⚡ Next Gen Assistant"
+if "selected_model_choice" not in st.session_state:
+    st.session_state.selected_model_choice = FLASH_OPTION
+if "web_access_widget" not in st.session_state:
+    st.session_state.web_access_widget = True
+if "code_exec_widget" not in st.session_state:
+    st.session_state.code_exec_widget = False
 if "custom_api_key" not in st.session_state:
     st.session_state.custom_api_key = ""
-if "web_access" not in st.session_state:
-    st.session_state.web_access = True
 
 visitor_id = get_visitor_id()
 usage_record = get_usage_record(visitor_id)
@@ -213,6 +225,16 @@ def trigger_retry():
     if st.session_state.messages and st.session_state.messages[-1]["role"] == "assistant":
         st.session_state.messages.pop()
         st.session_state.retry_last = True
+
+
+def on_code_exec_change():
+    if st.session_state.code_exec_widget:
+        st.session_state.selected_model_choice = DEEP_OPTION
+
+
+def on_model_change():
+    if st.session_state.selected_model_choice == FLASH_OPTION:
+        st.session_state.code_exec_widget = False
 
 
 # ==========================================
@@ -234,44 +256,11 @@ def is_simple_greeting_or_identity(text_lower: str, attachments: list[dict]) -> 
     return any(phrase in text_lower for phrase in simple_phrases)
 
 
-def needs_code_execution(user_text: str, attachments: list[dict], selected_mode: str) -> bool:
-    if selected_mode == "✍️ Creative Writer":
-        return False
-    text_lower = user_text.lower().strip()
-    if is_simple_greeting_or_identity(text_lower, attachments):
-        return False
-
-    has_data_file = any(
-        att.get("name", "").lower().endswith((".csv", ".json")) for att in attachments
-    )
-    if has_data_file and any(
-        kw in text_lower for kw in ("average", "sum", "total", "calculate", "count", "stats", "analyze", "mean", "max", "min")
-    ):
-        return True
-
-    math_or_verify_keywords = (
-        "calculate", "compute", "compound interest", "percentage", "percent of",
-        "how many days", "days between", "fibonacci", "factorial", "prime number",
-        "probability", "standard deviation", "variance", "average of", "mean of",
-        "solve for", "quadratic", "integral", "derivative", "matrix", "verify with code",
-        "run code", "execute",
-    )
-    if any(kw in text_lower for kw in math_or_verify_keywords):
-        return True
-
-    if re.search(r"\d+\s*[\+\-\*/\^]\s*\d+", user_text):
-        return True
-
-    return False
-
-
 def needs_web_search(
-    user_text: str, attachments: list[dict], selected_mode: str, web_enabled: bool
+    user_text: str, attachments: list[dict], web_enabled: bool, is_deep: bool
 ) -> bool:
     if not web_enabled:
         return False
-    if selected_mode == "🔬 Deep Research":
-        return True
     text_lower = user_text.lower().strip()
     if is_simple_greeting_or_identity(text_lower, attachments):
         return False
@@ -282,7 +271,7 @@ def needs_web_search(
         "today", "latest", "news", "current", "now", "price", "weather", "score",
         "recent", "live", "update", "version", "release", "who won", "stock",
         "bitcoin", "crypto", "match", "search", "online", "2025", "2026", "2027",
-        "happening", "trending", "forecast", "currency", "exchange rate",
+        "happening", "trending", "forecast", "currency", "exchange rate", "research",
     )
     if any(kw in text_lower for kw in live_keywords):
         return True
@@ -295,47 +284,55 @@ def needs_web_search(
         "fix this", "solve", "equation", "poem", "story", "essay", "bio", "```",
         "calculate", "compute", "compound interest", "factorial", "fibonacci",
     )
-    if selected_mode in ("💻 Code Architect", "✍️ Creative Writer") or any(
-        kw in text_lower for kw in offline_keywords
-    ):
+    if any(kw in text_lower for kw in offline_keywords):
         return False
 
+    # Deep model uses live web search broadly for open-ended / research questions
+    if is_deep:
+        return True
+
     return True
+
+
+def should_run_deep_research(
+    user_text: str,
+    attachments: list[dict],
+    is_deep: bool,
+    web_used: bool,
+    code_exec_on: bool,
+) -> bool:
+    if not is_deep or not web_used or code_exec_on:
+        return False
+    text_lower = user_text.lower().strip()
+    if is_simple_greeting_or_identity(text_lower, attachments):
+        return False
+    if attachments:
+        return False
+    # Trigger 2-step research planner on substantial / research / comparison queries
+    research_triggers = (
+        "research", "compare", "comparison", "vs", "pros and cons", "analyze",
+        "analysis", "deep dive", "report", "trends", "future of", "best ",
+        "explain", "overview", "why ", "how does", "latest", "news", "career",
+    )
+    return len(user_text) >= 45 or any(tok in text_lower for tok in research_triggers)
 
 
 def route_model_and_thinking(
     user_text: str,
     attachments: list[dict],
-    selected_mode: str,
-    use_code_exec: bool,
+    selected_choice: str,
+    code_exec_on: bool,
 ) -> tuple[str, str]:
-    # Deep Research and Code Execution ALWAYS route to DEEP_MODEL
-    if selected_mode == "🔬 Deep Research" or use_code_exec:
+    # Code execution OR Next Gen Deep choice ALWAYS routes to DEEP_MODEL
+    if code_exec_on or selected_choice == DEEP_OPTION:
         return DEEP_MODEL, "HIGH"
 
+    # Next Gen Flash choice routes to FAST_MODEL with smart thinking depth
     text_lower = user_text.lower().strip()
     if is_simple_greeting_or_identity(text_lower, attachments):
         return FAST_MODEL, "MINIMAL"
-
-    if attachments or contains_url(user_text):
-        return DEEP_MODEL, "HIGH"
-
-    critical_keywords = (
-        "code", "python", "javascript", "typescript", "java", "c++", "html", "css",
-        "sql", "react", "function", "script", "debug", "error", "bug", "fix",
-        "algorithm", "math", "calculus", "algebra", "equation", "solve", "calculate",
-        "prove", "proof", "architecture", "system design", "database", "security",
-        "critical", "complex", "analyze", "compare", "optimize", "research",
-        "step by step", "step-by-step", "in detail", "write a program", "build a", "```",
-    )
-    if (
-        len(user_text) >= 180
-        or "\n" in user_text
-        or any(kw in text_lower for kw in critical_keywords)
-        or (selected_mode == "💻 Code Architect" and len(user_text) > 35)
-    ):
-        return DEEP_MODEL, "HIGH"
-
+    if attachments or contains_url(user_text) or len(user_text) >= 180 or "\n" in user_text:
+        return FAST_MODEL, "HIGH"
     if len(user_text) <= 80:
         return FAST_MODEL, "LOW"
     return FAST_MODEL, "MEDIUM"
@@ -344,16 +341,16 @@ def route_model_and_thinking(
 def build_tools(
     user_text: str,
     attachments: list[dict],
-    selected_mode: str,
     web_enabled: bool,
-    use_code_exec: bool,
+    code_exec_on: bool,
+    is_deep: bool,
 ) -> list[types.Tool]:
     tools = []
-    if needs_web_search(user_text, attachments, selected_mode, web_enabled):
+    if needs_web_search(user_text, attachments, web_enabled, is_deep):
         tools.append(types.Tool(google_search=types.GoogleSearch()))
         if contains_url(user_text):
             tools.append(types.Tool(url_context=types.UrlContext()))
-    if use_code_exec:
+    if code_exec_on:
         tools.append(types.Tool(code_execution=types.CodeExecution()))
     return tools
 
@@ -371,8 +368,7 @@ def update_rolling_memory(client):
     transcript_lines = []
     for m in older_chunk:
         role_label = "User" if m["role"] == "user" else "Assistant"
-        snippet = m["content"][:800]
-        transcript_lines.append(f"{role_label}: {snippet}")
+        transcript_lines.append(f"{role_label}: {m['content'][:800]}")
 
     prompt = (
         "Update the concise conversation memory summary below using the new conversation lines. "
@@ -470,7 +466,7 @@ def build_contents(messages: list[dict], research_angles: list[str] | None = Non
             angles_block = "\n".join(f"- {a}" for a in research_angles)
             text_body = (
                 f"{text_body}\n\n[Deep Research Sub-Queries to Investigate Thoroughly:\n"
-                f"{angles_block}\nSynthesize a structured report with sections and key takeaways.]"
+                f"{angles_block}\nSynthesize a structured, well-cited answer covering these angles.]"
             )
 
         parts = [types.Part.from_text(text=text_body)]
@@ -553,7 +549,7 @@ def stream_ai_response(
         )
     full_system_prompt = f"{system_prompt}\n\nCurrent Date (UTC): {today_str}.{memory_block}"
 
-    # Build failover chain: always falls back to FAST_MODEL cleanly if ANY non-auth error occurs
+    # Always fail over cleanly to Flash (and tool-free Flash) on any non-auth error
     flash_tools = [t for t in tools if not getattr(t, "code_execution", None)]
     if primary_model == DEEP_MODEL:
         attempts = [
@@ -622,7 +618,6 @@ def stream_ai_response(
             if yielded_any:
                 return
 
-            # Empty stream: try next fallback model if available
             if idx < len(attempts) - 1:
                 time.sleep(0.4)
                 continue
@@ -676,17 +671,20 @@ def render_copy_button(text_to_copy: str):
     <html>
     <head>
     <style>
-      body {{ margin: 0; padding: 0; background: transparent; font-family: sans-serif; }}
+      body {{ margin: 0; padding: 0; background: transparent; overflow: hidden; }}
       button {{
-        width: 100%;
-        height: 36px;
-        border-radius: 10px;
-        border: 1px solid rgba(99, 102, 241, 0.35);
-        background-color: rgba(19, 26, 42, 0.85);
+        width: 32px;
+        height: 30px;
+        border-radius: 8px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background-color: rgba(255, 255, 255, 0.04);
         color: #E2E8F0;
-        font-size: 13px;
-        font-weight: 500;
+        font-size: 14px;
+        line-height: 1;
         cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
         transition: all 0.2s ease;
       }}
       button:hover {{
@@ -696,7 +694,7 @@ def render_copy_button(text_to_copy: str):
     </style>
     </head>
     <body>
-      <button id="copyBtn" onclick="copyText()">📋 Copy</button>
+      <button id="copyBtn" title="Copy response" onclick="copyText()">📋</button>
       <script>
         const content = {safe_json};
         function fallbackCopy(str) {{
@@ -724,33 +722,44 @@ def render_copy_button(text_to_copy: str):
           if (!copied) {{
             copied = fallbackCopy(content);
           }}
-          if (copied) {{
-            btn.innerText = '✅ Copied!';
-            setTimeout(() => {{ btn.innerText = '📋 Copy'; }}, 1800);
-          }} else {{
-            btn.innerText = '⚠️ Use Select';
-            setTimeout(() => {{ btn.innerText = '📋 Copy'; }}, 1800);
-          }}
+          btn.innerText = copied ? '✅' : '⚠️';
+          setTimeout(() => {{ btn.innerText = '📋'; }}, 1600);
         }}
       </script>
     </body>
     </html>
     """
-    components.html(html_code, height=40)
+    components.html(html_code, width=34, height=32)
 
 
 def render_message_actions(msg_index: int, content: str, is_latest_assistant: bool):
-    col1, col2, _ = st.columns([1.3, 1.3, 3.4], gap="small")
-    with col1:
-        render_copy_button(content)
-    with col2:
-        if is_latest_assistant:
-            st.button(
-                "🔄 Retry",
-                key=f"retry_{msg_index}",
-                use_container_width=True,
-                on_click=trigger_retry,
-            )
+    try:
+        action_bar = st.container(horizontal=True, horizontal_alignment="right", gap="small")
+    except TypeError:
+        action_bar = None
+
+    if action_bar is not None:
+        with action_bar:
+            if is_latest_assistant:
+                st.button(
+                    "🔄",
+                    key=f"retry_{msg_index}",
+                    help="Retry response",
+                    on_click=trigger_retry,
+                )
+            render_copy_button(content)
+    else:
+        _, c1, c2 = st.columns([8, 0.7, 0.7], gap="small")
+        with c1:
+            if is_latest_assistant:
+                st.button(
+                    "🔄",
+                    key=f"retry_{msg_index}",
+                    help="Retry response",
+                    on_click=trigger_retry,
+                )
+        with c2:
+            render_copy_button(content)
 
 
 # ==========================================
@@ -761,7 +770,7 @@ st.markdown(
     <div class="hero-box">
         <div class="hero-badge">NEXT GEN AI • DEVELOPED BY RAHAN</div>
         <div class="hero-title">Next Generation AI</div>
-        <p class="hero-sub">Web search, code sandbox, rolling memory & Deep Research — private & free.</p>
+        <p class="hero-sub">Fast everyday AI + flagship deep reasoning, web search & rolling memory.</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -773,7 +782,7 @@ if not st.session_state.messages and not st.session_state.get("pending_prompt"):
     starters = [
         ("⚡ Who are you?", "Who are you and who created you?"),
         ("🌍 Latest tech news today", "What are the biggest technology and AI news headlines today?"),
-        ("🧮 Compound interest math", "Calculate compound interest on $5,000 at 8.5% annual interest for 12 years, compounded monthly."),
+        ("📚 Explain Quantum Computing", "Explain quantum computing like I am 12 years old."),
         ("🐍 Write a Python game", "Write a fun number guessing game in Python with clear comments."),
     ]
     for idx, (label, full_prompt) in enumerate(starters):
@@ -873,21 +882,25 @@ if user_text or uploaded_files or is_retry_mode:
                     st.markdown(user_text)
 
             with st.chat_message("assistant", avatar="⚡"):
-                selected_mode = st.session_state.selected_mode
-                use_code_exec = needs_code_execution(user_text, attachments, selected_mode)
+                selected_choice = st.session_state.selected_model_choice
+                web_on = st.session_state.web_access_widget
+                code_exec_on = st.session_state.code_exec_widget
+                is_deep_choice = (selected_choice == DEEP_OPTION) or code_exec_on
+
                 chosen_model, thinking_level = route_model_and_thinking(
                     user_text=user_text,
                     attachments=attachments,
-                    selected_mode=selected_mode,
-                    use_code_exec=use_code_exec,
+                    selected_choice=selected_choice,
+                    code_exec_on=code_exec_on,
                 )
                 active_tools = build_tools(
                     user_text=user_text,
                     attachments=attachments,
-                    selected_mode=selected_mode,
-                    web_enabled=st.session_state.web_access,
-                    use_code_exec=use_code_exec,
+                    web_enabled=web_on,
+                    code_exec_on=code_exec_on,
+                    is_deep=is_deep_choice,
                 )
+                has_web_tool = any(getattr(t, "google_search", None) for t in active_tools)
 
                 placeholder = st.empty()
                 sources_found = []
@@ -898,13 +911,19 @@ if user_text or uploaded_files or is_retry_mode:
                     update_rolling_memory(client)
 
                     research_angles = []
-                    if selected_mode == "🔬 Deep Research":
+                    if should_run_deep_research(
+                        user_text=user_text,
+                        attachments=attachments,
+                        is_deep=is_deep_choice,
+                        web_used=has_web_tool,
+                        code_exec_on=code_exec_on,
+                    ):
                         placeholder.markdown("🔬 *Planning deep research...*")
                         research_angles = plan_research_angles(client, user_text)
                         placeholder.markdown("🔬 *Researching & writing report...*")
-                    elif use_code_exec:
+                    elif code_exec_on:
                         placeholder.markdown("🧮 *Calculating & verifying with Python...*")
-                    elif active_tools:
+                    elif has_web_tool:
                         if contains_url(user_text):
                             placeholder.markdown("🌐 *Searching web & reading link...*")
                         else:
@@ -915,7 +934,7 @@ if user_text or uploaded_files or is_retry_mode:
                         placeholder.markdown("⚡ *Generating response...*")
 
                     contents = build_contents(st.session_state.messages, research_angles=research_angles)
-                    system_prompt = MODES[selected_mode]
+                    system_prompt = MODEL_PROMPTS[DEEP_OPTION if is_deep_choice else FLASH_OPTION]
 
                     reply_text = ""
                     for ev_type, payload in stream_ai_response(
@@ -975,7 +994,7 @@ if user_text or uploaded_files or is_retry_mode:
 
 
 # ==========================================
-# 8. SIDEBAR (CONTROLS & PRIVACY)
+# 8. SIDEBAR (2 MODELS, TOGGLES & PRIVACY)
 # ==========================================
 with st.sidebar:
     st.markdown("## ⚡ Next Gen AI")
@@ -986,16 +1005,24 @@ with st.sidebar:
     else:
         st.error("🔴 Missing `GEMINI_API_KEY` in Secrets")
 
-    st.session_state.selected_mode = st.selectbox(
-        "Choose AI Mode",
-        options=list(MODES.keys()),
-        index=list(MODES.keys()).index(st.session_state.selected_mode),
+    st.selectbox(
+        "Choose AI Model",
+        options=MODEL_OPTIONS,
+        key="selected_model_choice",
+        on_change=on_model_change,
     )
 
-    st.session_state.web_access = st.toggle(
+    st.toggle(
         "🌐 Live Web Search & URL Reader",
-        value=st.session_state.web_access,
+        key="web_access_widget",
         help="Lets Next Gen AI search real-time info and read webpage links you paste.",
+    )
+
+    st.toggle(
+        "🧮 Python Code Execution",
+        key="code_exec_widget",
+        on_change=on_code_exec_change,
+        help="Runs Python in a cloud sandbox for exact math & data verification (auto-switches to Next Gen Deep).",
     )
 
     if st.button("🗑️ New Chat", use_container_width=True):
@@ -1072,4 +1099,4 @@ with st.sidebar:
     st.caption(
         "🔒 **Privacy Notice:** Next Gen AI stores zero chats on any server or database. "
         "Please avoid uploading passwords, IDs, or private secrets."
-    )
+                   )
