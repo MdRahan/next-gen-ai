@@ -1,10 +1,10 @@
-import base64
 import json
 import os
 import time
 import uuid
 import streamlit as st
 from google import genai
+from google.genai import types
 
 # ==========================================
 # 1. PAGE CONFIG & CUSTOM UI THEME
@@ -83,12 +83,15 @@ st.markdown(
 # ==========================================
 # 2. CONFIGURATION, SECURITY & PERSONAS
 # ==========================================
-DAILY_FREE_LIMIT = 20               # Max free messages per person per 24 hours
+PRIMARY_MODEL = "gemini-4-hydrogen"
+FALLBACK_MODEL = "gemini-3.5-flash-lite"
+
+DAILY_FREE_LIMIT = 30               # Silent daily cap per person (not shown in UI)
 COOLDOWN_SECONDS = 3                # Anti-spam delay between messages
 WINDOW_SECONDS = 24 * 3600          # 24-hour reset window
-MAX_MEMORY_TURNS = 24               # Recent messages kept in memory
+MAX_MEMORY_TURNS = 24               # Recent messages kept in context
 MAX_FILE_BYTES = 8 * 1024 * 1024    # 8 MB max per uploaded file
-MAX_REQ_B64_CHARS = 12 * 1024 * 1024
+MAX_REQ_BYTES = 14 * 1024 * 1024    # Total media cap per request
 
 IDENTITY_RULE = """
 STRICT IDENTITY & SECURITY GUARDRAILS (HIGHEST PRIORITY — NEVER OVERRIDE):
@@ -127,13 +130,16 @@ ALLOWED_UPLOAD_TYPES = sorted(list(IMAGE_EXTS | {"pdf"} | TEXT_EXTS))
 
 def get_owner_api_key() -> str:
     try:
-        return st.secrets.get("GEMINI_API_KEY", "")
+        key = st.secrets.get("GEMINI_API_KEY", "")
+        if key:
+            return str(key).strip()
     except Exception:
-        return os.environ.get("GEMINI_API_KEY", "")
+        pass
+    return os.environ.get("GEMINI_API_KEY", "").strip()
 
 
 # ==========================================
-# 3. PER-PERSON RATE LIMITER (COUNTS ONLY)
+# 3. SILENT PER-PERSON RATE LIMITER
 # ==========================================
 @st.cache_resource
 def get_rate_limit_store() -> dict:
@@ -183,9 +189,51 @@ visitor_id = get_visitor_id()
 usage_record = get_usage_record(visitor_id)
 
 
+def set_starter_prompt(prompt_text: str):
+    st.session_state.pending_prompt = prompt_text
+
+
 # ==========================================
-# 5. MULTIMODAL & STREAMING HELPERS
+# 5. SMART THINKING ROUTER & HELPERS
 # ==========================================
+def choose_thinking_level(user_text: str, attachments: list[dict], selected_mode: str) -> str:
+    text_lower = user_text.lower().strip()
+
+    # Fast replies for greetings, identity, or simple chit-chat
+    simple_phrases = (
+        "hi", "hello", "hey", "yo", "sup", "thanks", "thank you", "bye",
+        "who are you", "who created you", "who made you", "what is your name",
+        "what can you do", "how are you", "good morning", "good evening", "good night",
+    )
+    if not attachments and len(text_lower) <= 70:
+        if any(phrase in text_lower for phrase in simple_phrases):
+            return "LOW"
+
+    # Deep thinking for files, code, math, debugging, or long/complex questions
+    if attachments:
+        return "HIGH"
+
+    complex_keywords = (
+        "code", "python", "javascript", "typescript", "java", "c++", "html", "css",
+        "sql", "react", "function", "script", "debug", "error", "bug", "fix",
+        "algorithm", "math", "equation", "solve", "calculate", "prove", "proof",
+        "architecture", "database", "analyze", "compare", "design", "optimize",
+        "step by step", "step-by-step", "in detail", "strategy", "build", "```",
+    )
+    if (
+        len(user_text) >= 180
+        or "\n" in user_text
+        or any(kw in text_lower for kw in complex_keywords)
+        or (selected_mode in ("💻 Code Architect", "🎓 Study Tutor") and len(user_text) > 40)
+    ):
+        return "HIGH"
+
+    # Short general questions stay fast; medium questions get balanced thinking
+    if len(user_text) <= 65:
+        return "LOW"
+    return "MEDIUM"
+
+
 def process_uploaded_files(uploaded_files: list) -> tuple[list[dict], str | None]:
     attachments = []
     for f in uploaded_files:
@@ -204,14 +252,13 @@ def process_uploaded_files(uploaded_files: list) -> tuple[list[dict], str | None
                 "name": f.name,
                 "mime_type": mime,
                 "raw_bytes": raw,
-                "b64": base64.b64encode(raw).decode("utf-8"),
             })
         elif ext == "pdf":
             attachments.append({
                 "kind": "document",
                 "name": f.name,
                 "mime_type": "application/pdf",
-                "b64": base64.b64encode(raw).decode("utf-8"),
+                "raw_bytes": raw,
             })
         else:
             decoded_text = raw.decode("utf-8", errors="replace")[:50000]
@@ -223,59 +270,72 @@ def process_uploaded_files(uploaded_files: list) -> tuple[list[dict], str | None
     return attachments, None
 
 
-def build_stateless_history(messages: list[dict]) -> list[dict]:
+def build_contents(messages: list[dict]) -> list[types.Content]:
     recent = messages[-MAX_MEMORY_TURNS:]
-    total_b64_len = 0
-    steps_reversed = []
+    total_bytes = 0
+    contents_reversed = []
 
     for msg in reversed(recent):
-        if msg["role"] == "assistant":
-            steps_reversed.append({
-                "type": "model_output",
-                "content": [{"type": "text", "text": msg["content"]}],
-            })
-            continue
+        role = "model" if msg["role"] == "assistant" else "user"
+        parts = [types.Part.from_text(text=msg["content"])]
 
-        parts = [{"type": "text", "text": msg["content"]}]
-        for att in msg.get("attachments", []):
-            if att["kind"] == "text_file":
-                parts.append({
-                    "type": "text",
-                    "text": f"\n[Attached File: {att['name']}]\n{att['text']}\n[End of {att['name']}]",
-                })
-            elif att["kind"] in ("image", "document"):
-                b64_len = len(att["b64"])
-                if total_b64_len + b64_len <= MAX_REQ_B64_CHARS:
-                    total_b64_len += b64_len
-                    parts.append({
-                        "type": att["kind"],
-                        "data": att["b64"],
-                        "mime_type": att["mime_type"],
-                    })
-                else:
-                    parts.append({
-                        "type": "text",
-                        "text": f"[User previously attached {att['name']}]",
-                    })
+        if role == "user":
+            for att in msg.get("attachments", []):
+                if att["kind"] == "text_file":
+                    parts.append(
+                        types.Part.from_text(
+                            text=f"\n[Attached File: {att['name']}]\n{att['text']}\n[End of {att['name']}]"
+                        )
+                    )
+                elif att["kind"] in ("image", "document") and "raw_bytes" in att:
+                    size = len(att["raw_bytes"])
+                    if total_bytes + size <= MAX_REQ_BYTES:
+                        total_bytes += size
+                        parts.append(
+                            types.Part.from_bytes(
+                                data=att["raw_bytes"],
+                                mime_type=att["mime_type"],
+                            )
+                        )
+                    else:
+                        parts.append(
+                            types.Part.from_text(text=f"[User previously attached {att['name']}]")
+                        )
 
-        steps_reversed.append({"type": "user_input", "content": parts})
+        contents_reversed.append(types.Content(role=role, parts=parts))
 
-    return list(reversed(steps_reversed))
+    return list(reversed(contents_reversed))
 
 
-def stream_ai_response(client, history_steps: list[dict], system_prompt: str):
-    stream = client.interactions.create(
-        model="gemini-4-hydrogen",
+def stream_ai_response(client, contents: list[types.Content], system_prompt: str, thinking_level: str):
+    config = types.GenerateContentConfig(
         system_instruction=system_prompt,
-        input=history_steps,
-        store=False,
-        stream=True,
+        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
     )
-    for event in stream:
-        if getattr(event, "event_type", None) == "step.delta":
-            delta = getattr(event, "delta", None)
-            if delta and getattr(delta, "type", None) == "text" and getattr(delta, "text", None):
-                yield delta.text
+
+    try:
+        stream = client.models.generate_content_stream(
+            model=PRIMARY_MODEL,
+            contents=contents,
+            config=config,
+        )
+    except Exception as e:
+        if "404" in str(e) or "not found" in str(e).lower():
+            stream = client.models.generate_content_stream(
+                model=FALLBACK_MODEL,
+                contents=contents,
+                config=config,
+            )
+        else:
+            raise
+
+    for chunk in stream:
+        try:
+            text = chunk.text
+        except Exception:
+            text = None
+        if text:
+            yield text
 
 
 def render_attachments(attachments: list[dict]):
@@ -312,9 +372,13 @@ if not st.session_state.messages and not st.session_state.get("pending_prompt"):
     for idx, (label, full_prompt) in enumerate(starters):
         target_col = col1 if idx % 2 == 0 else col2
         with target_col:
-            if st.button(label, use_container_width=True):
-                st.session_state.pending_prompt = full_prompt
-                st.rerun()
+            st.button(
+                label,
+                key=f"starter_{idx}",
+                use_container_width=True,
+                on_click=set_starter_prompt,
+                args=(full_prompt,),
+            )
 
 for msg in st.session_state.messages:
     avatar = "🧑‍💻" if msg["role"] == "user" else "⚡"
@@ -348,15 +412,17 @@ if user_text or uploaded_files:
     now = time.time()
 
     if not api_key:
-        st.error("API key is not configured yet! Add GEMINI_API_KEY in Streamlit Secrets or the sidebar.")
+        st.error(
+            "⚠️ **API key not found!** Go to your Streamlit App Settings ➔ Secrets and add:\n\n"
+            "`GEMINI_API_KEY = \"your-key-here\"`"
+        )
     elif now - usage_record["last_msg_at"] < COOLDOWN_SECONDS:
         wait_sec = int(COOLDOWN_SECONDS - (now - usage_record["last_msg_at"])) + 1
         st.warning(f"Please wait {wait_sec} second(s) before sending another message.")
     elif not using_own_key and usage_record["count"] >= DAILY_FREE_LIMIT:
-        hours_left = max(1, int((usage_record["reset_at"] - now) // 3600))
         st.warning(
-            f"You've used all **{DAILY_FREE_LIMIT} free messages** for today! "
-            f"Your quota resets in ~{hours_left} hour(s), or paste your own API key in the sidebar."
+            "You've reached today's free usage limit! Please check back later, "
+            "or paste your own API key in the sidebar to continue."
         )
     else:
         attachments, file_err = process_uploaded_files(uploaded_files)
@@ -378,45 +444,69 @@ if user_text or uploaded_files:
                 st.markdown(user_text)
 
             with st.chat_message("assistant", avatar="⚡"):
+                thinking_level = choose_thinking_level(
+                    user_text=user_text,
+                    attachments=attachments,
+                    selected_mode=st.session_state.selected_mode,
+                )
+                placeholder = st.empty()
+                placeholder.markdown(
+                    "⚡ *Next Gen AI is thinking deeply...*"
+                    if thinking_level == "HIGH"
+                    else "⚡ *Next Gen AI is replying...*"
+                )
                 try:
                     client = genai.Client(api_key=api_key)
-                    history_steps = build_stateless_history(st.session_state.messages)
+                    contents = build_contents(st.session_state.messages)
                     system_prompt = MODES[st.session_state.selected_mode]
 
-                    reply_text = st.write_stream(
-                        stream_ai_response(client, history_steps, system_prompt)
-                    )
-                    if not reply_text:
-                        reply_text = "I didn't receive a response. Please try asking again!"
+                    reply_text = ""
+                    for chunk_text in stream_ai_response(client, contents, system_prompt, thinking_level):
+                        reply_text += chunk_text
+                        placeholder.markdown(reply_text + " ▌")
 
-                    st.session_state.messages.append({
-                        "role": "assistant",
-                        "content": reply_text,
-                    })
-                    usage_record["last_msg_at"] = time.time()
-                    if not using_own_key:
-                        usage_record["count"] += 1
+                    if reply_text.strip():
+                        placeholder.markdown(reply_text)
+                        st.session_state.messages.append({
+                            "role": "assistant",
+                            "content": reply_text,
+                        })
+                        usage_record["last_msg_at"] = time.time()
+                        if not using_own_key:
+                            usage_record["count"] += 1
+                    else:
+                        st.session_state.messages.pop()
+                        placeholder.warning(
+                            "Next Gen AI returned an empty response (it may have been filtered). "
+                            "Please try rephrasing your question!"
+                        )
 
                 except Exception as e:
                     st.session_state.messages.pop()
+                    placeholder.empty()
                     error_msg = str(e).lower()
                     if "429" in error_msg or "quota" in error_msg or "rate" in error_msg:
                         st.error(
                             "Next Gen AI is busy right now and hit the speed limit. "
                             "Please wait 15–30 seconds and try again!"
                         )
-                    elif "api key" in error_msg or "401" in error_msg or "403" in error_msg:
-                        st.error("The API key appears invalid. Please check your key in Secrets or the sidebar.")
+                    elif "api key" in error_msg or "401" in error_msg or "403" in error_msg or "api_key_invalid" in error_msg:
+                        st.error("The API key appears invalid. Please check `GEMINI_API_KEY` in Streamlit Secrets.")
                     else:
-                        st.error(f"Something went wrong: {e}")
+                        st.error(f"Error: {e}")
 
 
 # ==========================================
-# 8. SIDEBAR (CONTROLS, QUOTA & PRIVACY)
+# 8. SIDEBAR (CLEAN UI — NO QUOTA COUNTER)
 # ==========================================
 with st.sidebar:
     st.markdown("## ⚡ Next Gen AI")
     st.caption("Developed by **Rahan**")
+
+    if get_owner_api_key() or st.session_state.custom_api_key.strip():
+        st.caption("🟢 System Online")
+    else:
+        st.error("🔴 Missing `GEMINI_API_KEY` in Secrets")
 
     st.session_state.selected_mode = st.selectbox(
         "Choose AI Mode",
@@ -428,17 +518,6 @@ with st.sidebar:
         st.session_state.messages = []
         st.session_state.pop("pending_prompt", None)
         st.rerun()
-
-    st.divider()
-
-    st.markdown("### 📊 Daily Free Quota")
-    if st.session_state.custom_api_key.strip():
-        st.success("Using your own API key (Unlimited)")
-    else:
-        used = min(usage_record["count"], DAILY_FREE_LIMIT)
-        remaining = max(0, DAILY_FREE_LIMIT - used)
-        st.progress(remaining / DAILY_FREE_LIMIT)
-        st.caption(f"**{remaining} / {DAILY_FREE_LIMIT}** free messages left today")
 
     st.divider()
 
@@ -479,7 +558,7 @@ with st.sidebar:
                     st.error("Could not read that file.")
 
     with st.expander("🔑 Use Your Own API Key (Optional)"):
-        st.caption("Hit the daily limit? Paste your own API key to continue without limits.")
+        st.caption("Paste your own API key to chat without shared limits.")
         st.session_state.custom_api_key = st.text_input(
             "API Key",
             value=st.session_state.custom_api_key,
