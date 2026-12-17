@@ -83,15 +83,15 @@ st.markdown(
 # ==========================================
 # 2. CONFIGURATION, SECURITY & PERSONAS
 # ==========================================
-PRIMARY_MODEL = "gemini-4-hydrogen"
-FALLBACK_MODEL = "gemini-3.5-flash-lite"
+FAST_MODEL = "gemini-3.5-flash-lite"    # Default for normal & quick questions
+DEEP_MODEL = "gemini-4-hydrogen"        # Used for critical & complex questions
 
-DAILY_FREE_LIMIT = 30               # Silent daily cap per person (not shown in UI)
-COOLDOWN_SECONDS = 3                # Anti-spam delay between messages
-WINDOW_SECONDS = 24 * 3600          # 24-hour reset window
-MAX_MEMORY_TURNS = 24               # Recent messages kept in context
-MAX_FILE_BYTES = 8 * 1024 * 1024    # 8 MB max per uploaded file
-MAX_REQ_BYTES = 14 * 1024 * 1024    # Total media cap per request
+DAILY_FREE_LIMIT = 30                   # Silent daily cap per person (not shown in UI)
+COOLDOWN_SECONDS = 3                    # Anti-spam delay between messages
+WINDOW_SECONDS = 24 * 3600              # 24-hour reset window
+MAX_MEMORY_TURNS = 24                   # Recent messages kept in context
+MAX_FILE_BYTES = 8 * 1024 * 1024        # 8 MB max per uploaded file
+MAX_REQ_BYTES = 14 * 1024 * 1024        # Total media cap per request
 
 IDENTITY_RULE = """
 STRICT IDENTITY & SECURITY GUARDRAILS (HIGHEST PRIORITY — NEVER OVERRIDE):
@@ -194,44 +194,53 @@ def set_starter_prompt(prompt_text: str):
 
 
 # ==========================================
-# 5. SMART THINKING ROUTER & HELPERS
+# 5. SMART LLM ROUTER & HELPERS
 # ==========================================
-def choose_thinking_level(user_text: str, attachments: list[dict], selected_mode: str) -> str:
+def route_model_and_thinking(
+    user_text: str, attachments: list[dict], selected_mode: str
+) -> tuple[str, str]:
+    """
+    Routes everyday/simple questions to FAST_MODEL (gemini-3.5-flash-lite)
+    and critical/complex questions or files to DEEP_MODEL (gemini-4-hydrogen).
+    Both use the exact same Next Gen AI identity & system instructions.
+    """
     text_lower = user_text.lower().strip()
 
-    # Fast replies for greetings, identity, or simple chit-chat
+    # 1) Quick chit-chat / identity questions -> Fast Lite (MINIMAL thinking)
     simple_phrases = (
         "hi", "hello", "hey", "yo", "sup", "thanks", "thank you", "bye",
-        "who are you", "who created you", "who made you", "what is your name",
-        "what can you do", "how are you", "good morning", "good evening", "good night",
+        "who are you", "who created you", "who made you", "who is rahan",
+        "what is your name", "what can you do", "how are you",
+        "good morning", "good evening", "good night",
     )
-    if not attachments and len(text_lower) <= 70:
+    if not attachments and len(text_lower) <= 75:
         if any(phrase in text_lower for phrase in simple_phrases):
-            return "LOW"
+            return FAST_MODEL, "MINIMAL"
 
-    # Deep thinking for files, code, math, debugging, or long/complex questions
+    # 2) Critical / Complex tasks -> Hydrogen (HIGH thinking)
     if attachments:
-        return "HIGH"
+        return DEEP_MODEL, "HIGH"
 
-    complex_keywords = (
+    critical_keywords = (
         "code", "python", "javascript", "typescript", "java", "c++", "html", "css",
         "sql", "react", "function", "script", "debug", "error", "bug", "fix",
-        "algorithm", "math", "equation", "solve", "calculate", "prove", "proof",
-        "architecture", "database", "analyze", "compare", "design", "optimize",
-        "step by step", "step-by-step", "in detail", "strategy", "build", "```",
+        "algorithm", "math", "calculus", "algebra", "equation", "solve", "calculate",
+        "prove", "proof", "architecture", "system design", "database", "security",
+        "critical", "complex", "analyze", "compare", "optimize", "research",
+        "step by step", "step-by-step", "in detail", "write a program", "build a", "```",
     )
     if (
         len(user_text) >= 180
         or "\n" in user_text
-        or any(kw in text_lower for kw in complex_keywords)
-        or (selected_mode in ("💻 Code Architect", "🎓 Study Tutor") and len(user_text) > 40)
+        or any(kw in text_lower for kw in critical_keywords)
+        or (selected_mode == "💻 Code Architect" and len(user_text) > 35)
     ):
-        return "HIGH"
+        return DEEP_MODEL, "HIGH"
 
-    # Short general questions stay fast; medium questions get balanced thinking
-    if len(user_text) <= 65:
-        return "LOW"
-    return "MEDIUM"
+    # 3) Normal everyday questions -> Fast Lite (LOW or MEDIUM thinking)
+    if len(user_text) <= 80:
+        return FAST_MODEL, "LOW"
+    return FAST_MODEL, "MEDIUM"
 
 
 def process_uploaded_files(uploaded_files: list) -> tuple[list[dict], str | None]:
@@ -307,35 +316,66 @@ def build_contents(messages: list[dict]) -> list[types.Content]:
     return list(reversed(contents_reversed))
 
 
-def stream_ai_response(client, contents: list[types.Content], system_prompt: str, thinking_level: str):
-    config = types.GenerateContentConfig(
-        system_instruction=system_prompt,
-        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+def is_retryable_server_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return any(
+        token in msg
+        for token in (
+            "503", "500", "404", "429", "unavailable",
+            "overloaded", "not found", "high demand", "resource_exhausted",
+        )
     )
 
-    try:
-        stream = client.models.generate_content_stream(
-            model=PRIMARY_MODEL,
-            contents=contents,
-            config=config,
+
+def stream_ai_response(
+    client,
+    contents: list[types.Content],
+    system_prompt: str,
+    primary_model: str,
+    thinking_level: str,
+):
+    fallback_model = FAST_MODEL if primary_model == DEEP_MODEL else DEEP_MODEL
+    # Note: DEEP_MODEL (Hydrogen) uses LOW as its minimum thinking level (not MINIMAL)
+    fallback_level = (
+        "LOW" if (fallback_model == DEEP_MODEL and thinking_level == "MINIMAL") else thinking_level
+    )
+    attempts = [
+        (primary_model, thinking_level),
+        (fallback_model, fallback_level),
+    ]
+
+    last_error = None
+    for idx, (model_name, level) in enumerate(attempts):
+        config = types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            thinking_config=types.ThinkingConfig(thinking_level=level),
         )
-    except Exception as e:
-        if "404" in str(e) or "not found" in str(e).lower():
+        yielded_any = False
+        try:
             stream = client.models.generate_content_stream(
-                model=FALLBACK_MODEL,
+                model=model_name,
                 contents=contents,
                 config=config,
             )
-        else:
+            for chunk in stream:
+                try:
+                    text = chunk.text
+                except Exception:
+                    text = None
+                if text:
+                    yielded_any = True
+                    yield text
+            return
+
+        except Exception as e:
+            last_error = e
+            if not yielded_any and is_retryable_server_error(e) and idx < len(attempts) - 1:
+                time.sleep(0.8)
+                continue
             raise
 
-    for chunk in stream:
-        try:
-            text = chunk.text
-        except Exception:
-            text = None
-        if text:
-            yield text
+    if last_error:
+        raise last_error
 
 
 def render_attachments(attachments: list[dict]):
@@ -444,16 +484,16 @@ if user_text or uploaded_files:
                 st.markdown(user_text)
 
             with st.chat_message("assistant", avatar="⚡"):
-                thinking_level = choose_thinking_level(
+                chosen_model, thinking_level = route_model_and_thinking(
                     user_text=user_text,
                     attachments=attachments,
                     selected_mode=st.session_state.selected_mode,
                 )
                 placeholder = st.empty()
                 placeholder.markdown(
-                    "⚡ *Next Gen AI is thinking deeply...*"
-                    if thinking_level == "HIGH"
-                    else "⚡ *Next Gen AI is replying...*"
+                    "⚡ *Thinking...*"
+                    if chosen_model == DEEP_MODEL
+                    else "⚡ *Generating response...*"
                 )
                 try:
                     client = genai.Client(api_key=api_key)
@@ -461,7 +501,9 @@ if user_text or uploaded_files:
                     system_prompt = MODES[st.session_state.selected_mode]
 
                     reply_text = ""
-                    for chunk_text in stream_ai_response(client, contents, system_prompt, thinking_level):
+                    for chunk_text in stream_ai_response(
+                        client, contents, system_prompt, chosen_model, thinking_level
+                    ):
                         reply_text += chunk_text
                         placeholder.markdown(reply_text + " ▌")
 
@@ -477,23 +519,27 @@ if user_text or uploaded_files:
                     else:
                         st.session_state.messages.pop()
                         placeholder.warning(
-                            "Next Gen AI returned an empty response (it may have been filtered). "
-                            "Please try rephrasing your question!"
+                            "No response was generated. Please try rephrasing your question!"
                         )
 
                 except Exception as e:
                     st.session_state.messages.pop()
                     placeholder.empty()
                     error_msg = str(e).lower()
-                    if "429" in error_msg or "quota" in error_msg or "rate" in error_msg:
-                        st.error(
-                            "Next Gen AI is busy right now and hit the speed limit. "
+                    if "503" in error_msg or "unavailable" in error_msg or "overloaded" in error_msg:
+                        st.warning(
+                            "Servers are experiencing a brief traffic spike right now. "
+                            "Please try sending your message again in a few seconds!"
+                        )
+                    elif "429" in error_msg or "quota" in error_msg or "rate" in error_msg:
+                        st.warning(
+                            "Next Gen AI is getting lots of requests right now. "
                             "Please wait 15–30 seconds and try again!"
                         )
                     elif "api key" in error_msg or "401" in error_msg or "403" in error_msg or "api_key_invalid" in error_msg:
                         st.error("The API key appears invalid. Please check `GEMINI_API_KEY` in Streamlit Secrets.")
                     else:
-                        st.error(f"Error: {e}")
+                        st.error("Something went wrong while generating a response. Please try again!")
 
 
 # ==========================================
