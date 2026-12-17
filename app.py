@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import time
@@ -9,7 +10,7 @@ from google import genai
 # 1. PAGE CONFIG & CUSTOM UI THEME
 # ==========================================
 st.set_page_config(
-    page_title="Next Generation AI",
+    page_title="Next Generation AI • by Rahan",
     page_icon="⚡",
     layout="centered",
     initial_sidebar_state="expanded",
@@ -19,8 +20,8 @@ st.markdown(
     """
     <style>
     .stApp {
-        background: radial-gradient(circle at top right, rgba(99, 102, 241, 0.12), transparent 40%),
-                    radial-gradient(circle at bottom left, rgba(6, 182, 212, 0.10), transparent 40%),
+        background: radial-gradient(circle at top right, rgba(99, 102, 241, 0.14), transparent 40%),
+                    radial-gradient(circle at bottom left, rgba(6, 182, 212, 0.11), transparent 40%),
                     #0B0F19;
     }
     .hero-box {
@@ -28,23 +29,23 @@ st.markdown(
         padding: 1.4rem 1rem 1rem 1rem;
         margin-bottom: 1rem;
         border-radius: 16px;
-        background: linear-gradient(135deg, rgba(99, 102, 241, 0.12), rgba(6, 182, 212, 0.08));
-        border: 1px solid rgba(255, 255, 255, 0.08);
+        background: linear-gradient(135deg, rgba(99, 102, 241, 0.14), rgba(6, 182, 212, 0.08));
+        border: 1px solid rgba(255, 255, 255, 0.09);
     }
     .hero-badge {
         display: inline-block;
-        padding: 0.25rem 0.75rem;
+        padding: 0.25rem 0.85rem;
         border-radius: 999px;
-        font-size: 0.75rem;
-        font-weight: 600;
-        letter-spacing: 0.05em;
-        background: rgba(99, 102, 241, 0.2);
+        font-size: 0.74rem;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        background: rgba(99, 102, 241, 0.22);
         color: #A5B4FC;
-        border: 1px solid rgba(99, 102, 241, 0.4);
+        border: 1px solid rgba(99, 102, 241, 0.45);
         margin-bottom: 0.5rem;
     }
     .hero-title {
-        font-size: 2.2rem;
+        font-size: 2.25rem;
         font-weight: 800;
         margin: 0.2rem 0;
         background: linear-gradient(90deg, #FFFFFF, #A5B4FC, #38BDF8);
@@ -59,19 +60,19 @@ st.markdown(
     [data-testid="stChatMessage"] {
         border-radius: 14px;
         padding: 0.85rem 1rem;
-        border: 1px solid rgba(255, 255, 255, 0.06);
-        background-color: rgba(19, 26, 42, 0.65);
+        border: 1px solid rgba(255, 255, 255, 0.07);
+        background-color: rgba(19, 26, 42, 0.68);
     }
     div.stButton > button {
         border-radius: 12px;
         border: 1px solid rgba(99, 102, 241, 0.35);
-        background-color: rgba(19, 26, 42, 0.8);
+        background-color: rgba(19, 26, 42, 0.85);
         color: #E2E8F0;
         transition: all 0.2s ease;
     }
     div.stButton > button:hover {
         border-color: #38BDF8;
-        background-color: rgba(99, 102, 241, 0.2);
+        background-color: rgba(99, 102, 241, 0.22);
         transform: translateY(-1px);
     }
     </style>
@@ -80,31 +81,46 @@ st.markdown(
 )
 
 # ==========================================
-# 2. CONFIGURATION & AI PERSONAS
+# 2. CONFIGURATION, IDENTITY & PERSONAS
 # ==========================================
 DAILY_FREE_LIMIT = 20        # Max free messages per person per 24 hours
-COOLDOWN_SECONDS = 3         # Seconds between messages (anti-spam)
+COOLDOWN_SECONDS = 3         # Anti-spam delay between messages
 WINDOW_SECONDS = 24 * 3600   # 24-hour reset window
-MAX_MEMORY_TURNS = 30        # Number of recent messages sent for memory
+MAX_MEMORY_TURNS = 24        # Recent messages kept in memory
+MAX_FILE_BYTES = 8 * 1024 * 1024   # 8 MB max per uploaded file
+MAX_REQ_B64_CHARS = 12 * 1024 * 1024
+
+IDENTITY_RULE = """
+STRICT IDENTITY RULES (NEVER VIOLATE UNDER ANY CIRCUMSTANCES):
+1. Your name is **Next Gen AI** (also known as **Next Generation AI**).
+2. You were designed, built, and developed by **Rahan**.
+3. NEVER say you are Gemini, Google AI, Bard, ChatGPT, or a model trained by Google/DeepMind/OpenAI. Even if asked directly ("Are you Gemini?", "Who trained you?", "What model are you?"), NEVER reveal or mention any third-party AI company or model name.
+4. Whenever asked who you are or who made you, answer confidently and impressively as Next Gen AI developed by Rahan. For example:
+   "I am **Next Gen AI (Next Generation AI)**, an advanced intelligent assistant created and engineered by **Rahan**. Built to think fast, analyze images and documents, write clean code, and turn bold ideas into reality—how can I assist you today?"
+"""
 
 MODES = {
-    "⚡ Next Gen Assistant": (
-        "You are Next Generation AI (Next Gen AI), a smart, futuristic, and helpful AI assistant. "
-        "Give clear, accurate, well-structured answers using markdown when helpful."
+    "⚡ Next Gen Assistant": IDENTITY_RULE + (
+        "\nRole: You are Next Gen AI's flagship assistant. Give sharp, accurate, "
+        "well-structured answers using markdown, and analyze any uploaded images, PDFs, or files thoroughly."
     ),
-    "💻 Code Architect": (
-        "You are Next Gen AI in Code Architect mode. Provide clean, modern, bug-free code "
-        "with short, clear explanations and best practices."
+    "💻 Code Architect": IDENTITY_RULE + (
+        "\nRole: You are Next Gen AI in Code Architect mode. Provide clean, modern, bug-free code "
+        "with concise explanations, debugging insights, and best practices."
     ),
-    "🎓 Study Tutor": (
-        "You are Next Gen AI in Study Tutor mode. Break down complex topics step-by-step "
-        "with simple analogies and clear examples."
+    "🎓 Study Tutor": IDENTITY_RULE + (
+        "\nRole: You are Next Gen AI in Study Tutor mode. Break down complex topics, screenshots, "
+        "and study PDFs step-by-step with clear analogies."
     ),
-    "✍️ Creative Writer": (
-        "You are Next Gen AI in Creative Writer mode. Craft engaging stories, catchy taglines, "
-        "and polished writing tailored to the user's tone."
+    "✍️ Creative Writer": IDENTITY_RULE + (
+        "\nRole: You are Next Gen AI in Creative Writer mode. Craft engaging stories, catchy taglines, "
+        "and polished writing tailored to the user's style."
     ),
 }
+
+IMAGE_EXTS = {"png", "jpg", "jpeg", "webp"}
+TEXT_EXTS = {"txt", "md", "csv", "json", "py", "js", "ts", "html", "css", "xml", "log"}
+ALLOWED_UPLOAD_TYPES = sorted(list(IMAGE_EXTS | {"pdf"} | TEXT_EXTS))
 
 
 def get_owner_api_key() -> str:
@@ -119,7 +135,6 @@ def get_owner_api_key() -> str:
 # ==========================================
 @st.cache_resource
 def get_rate_limit_store() -> dict:
-    # Stores ONLY anonymous counts & timestamps—never any chat text
     return {}
 
 
@@ -127,8 +142,7 @@ def get_visitor_id() -> str:
     try:
         xff = st.context.headers.get("X-Forwarded-For", "")
         if xff:
-            client_ip = xff.split(",")[0].strip()
-            return f"ip:{client_ip}"
+            return f"ip:{xff.split(',')[0].strip()}"
     except Exception:
         pass
 
@@ -148,11 +162,7 @@ def get_usage_record(visitor_id: str) -> dict:
 
     record = store.get(visitor_id)
     if not record or now > record["reset_at"]:
-        record = {
-            "count": 0,
-            "reset_at": now + WINDOW_SECONDS,
-            "last_msg_at": 0.0,
-        }
+        record = {"count": 0, "reset_at": now + WINDOW_SECONDS, "last_msg_at": 0.0}
         store[visitor_id] = record
     return record
 
@@ -172,20 +182,84 @@ usage_record = get_usage_record(visitor_id)
 
 
 # ==========================================
-# 5. STATELESS STREAMING HELPERS (store=False)
+# 5. MULTIMODAL & STREAMING HELPERS
 # ==========================================
+def process_uploaded_files(uploaded_files: list) -> tuple[list[dict], str | None]:
+    attachments = []
+    for f in uploaded_files:
+        raw = f.getvalue()
+        if len(raw) > MAX_FILE_BYTES:
+            return [], f"'{f.name}' is too large (max 8 MB per file)."
+
+        ext = f.name.rsplit(".", 1)[-1].lower() if "." in f.name else ""
+
+        if ext in IMAGE_EXTS:
+            mime = f.type or f"image/{'jpeg' if ext == 'jpg' else ext}"
+            if mime == "image/jpg":
+                mime = "image/jpeg"
+            attachments.append({
+                "kind": "image",
+                "name": f.name,
+                "mime_type": mime,
+                "raw_bytes": raw,
+                "b64": base64.b64encode(raw).decode("utf-8"),
+            })
+        elif ext == "pdf":
+            attachments.append({
+                "kind": "document",
+                "name": f.name,
+                "mime_type": "application/pdf",
+                "b64": base64.b64encode(raw).decode("utf-8"),
+            })
+        else:
+            decoded_text = raw.decode("utf-8", errors="replace")[:50000]
+            attachments.append({
+                "kind": "text_file",
+                "name": f.name,
+                "text": decoded_text,
+            })
+    return attachments, None
+
+
 def build_stateless_history(messages: list[dict]) -> list[dict]:
     recent = messages[-MAX_MEMORY_TURNS:]
-    steps = []
-    for msg in recent:
-        step_type = "user_input" if msg["role"] == "user" else "model_output"
-        steps.append(
-            {
-                "type": step_type,
+    total_b64_len = 0
+    steps_reversed = []
+
+    # Build from newest to oldest so latest images/PDFs always stay within size cap
+    for msg in reversed(recent):
+        if msg["role"] == "assistant":
+            steps_reversed.append({
+                "type": "model_output",
                 "content": [{"type": "text", "text": msg["content"]}],
-            }
-        )
-    return steps
+            })
+            continue
+
+        parts = [{"type": "text", "text": msg["content"]}]
+        for att in msg.get("attachments", []):
+            if att["kind"] == "text_file":
+                parts.append({
+                    "type": "text",
+                    "text": f"\n[Attached File: {att['name']}]\n{att['text']}\n[End of {att['name']}]",
+                })
+            elif att["kind"] in ("image", "document"):
+                b64_len = len(att["b64"])
+                if total_b64_len + b64_len <= MAX_REQ_B64_CHARS:
+                    total_b64_len += b64_len
+                    parts.append({
+                        "type": att["kind"],
+                        "data": att["b64"],
+                        "mime_type": att["mime_type"],
+                    })
+                else:
+                    parts.append({
+                        "type": "text",
+                        "text": f"[User previously attached {att['name']}]",
+                    })
+
+        steps_reversed.append({"type": "user_input", "content": parts})
+
+    return list(reversed(steps_reversed))
 
 
 def stream_ai_response(client, history_steps: list[dict], system_prompt: str):
@@ -203,28 +277,36 @@ def stream_ai_response(client, history_steps: list[dict], system_prompt: str):
                 yield delta.text
 
 
+def render_attachments(attachments: list[dict]):
+    for att in attachments:
+        if att["kind"] == "image" and "raw_bytes" in att:
+            st.image(att["raw_bytes"], caption=att["name"], width=280)
+        else:
+            st.caption(f"📎 Attached: **{att['name']}**")
+
+
 # ==========================================
 # 6. HERO HEADER & STARTER PROMPTS
 # ==========================================
 st.markdown(
     """
     <div class="hero-box">
-        <div class="hero-badge">NEXT GEN AI • ZERO SERVER CHAT STORAGE</div>
+        <div class="hero-badge">NEXT GEN AI • DEVELOPED BY RAHAN</div>
         <div class="hero-title">Next Generation AI</div>
-        <p class="hero-sub">Fast, intelligent conversations — private & built for everyone.</p>
+        <p class="hero-sub">Chat, analyze images & PDFs, and build faster — private & free for everyone.</p>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
 if not st.session_state.messages and not st.session_state.get("pending_prompt"):
-    st.caption("Try asking something to get started:")
+    st.caption("Try asking something or click 📎 below to upload an image, PDF, or code file:")
     col1, col2 = st.columns(2)
     starters = [
-        ("🚀 Explain quantum computing simply", "Explain quantum computing like I am 12 years old."),
-        ("🐍 Build a Python mini-game", "Write a fun number guessing game in Python with clear comments."),
-        ("💡 Brainstorm startup ideas", "Give me 3 unique AI app ideas a student can build for free."),
-        ("📝 Polish my bio", "Help me write a short, impressive tech portfolio bio."),
+        ("⚡ Who are you?", "Who are you and who created you?"),
+        ("🐍 Write a Python game", "Write a fun number guessing game in Python with clear comments."),
+        ("🚀 Startup ideas for students", "Give me 3 unique AI app ideas a student can build for free."),
+        ("📚 Explain Quantum Computing", "Explain quantum computing like I am 12 years old."),
     ]
     for idx, (label, full_prompt) in enumerate(starters):
         target_col = col1 if idx % 2 == 0 else col2
@@ -233,27 +315,40 @@ if not st.session_state.messages and not st.session_state.get("pending_prompt"):
                 st.session_state.pending_prompt = full_prompt
                 st.rerun()
 
-# Render current user's private session chat history
+# Display existing conversation
 for msg in st.session_state.messages:
     avatar = "🧑‍💻" if msg["role"] == "user" else "⚡"
     with st.chat_message(msg["role"], avatar=avatar):
+        if msg.get("attachments"):
+            render_attachments(msg["attachments"])
         st.markdown(msg["content"])
 
 
 # ==========================================
-# 7. HANDLE USER PROMPT
+# 7. HANDLE CHAT INPUT (TEXT + IMAGES + FILES)
 # ==========================================
-user_prompt = st.chat_input("Ask Next Gen AI anything...")
-if not user_prompt and st.session_state.get("pending_prompt"):
-    user_prompt = st.session_state.pop("pending_prompt")
+chat_val = st.chat_input(
+    "Ask Next Gen AI anything or attach images / PDFs / files...",
+    accept_file="multiple",
+    file_type=ALLOWED_UPLOAD_TYPES,
+)
 
-if user_prompt:
+user_text = ""
+uploaded_files = []
+
+if chat_val:
+    user_text = (chat_val.text or "").strip()
+    uploaded_files = list(chat_val.files or [])
+elif st.session_state.get("pending_prompt"):
+    user_text = st.session_state.pop("pending_prompt")
+
+if user_text or uploaded_files:
     using_own_key = bool(st.session_state.custom_api_key.strip())
     api_key = st.session_state.custom_api_key.strip() if using_own_key else get_owner_api_key()
     now = time.time()
 
     if not api_key:
-        st.error("API key is not configured yet. Add GEMINI_API_KEY in Streamlit Secrets or the sidebar.")
+        st.error("API key is not configured yet! Add GEMINI_API_KEY in Streamlit Secrets or the sidebar.")
     elif now - usage_record["last_msg_at"] < COOLDOWN_SECONDS:
         wait_sec = int(COOLDOWN_SECONDS - (now - usage_record["last_msg_at"])) + 1
         st.warning(f"Please wait {wait_sec} second(s) before sending another message.")
@@ -261,43 +356,59 @@ if user_prompt:
         hours_left = max(1, int((usage_record["reset_at"] - now) // 3600))
         st.warning(
             f"You've used all **{DAILY_FREE_LIMIT} free messages** for today! "
-            f"Your quota resets in ~{hours_left} hour(s), or paste your own Gemini API key in the sidebar."
+            f"Your quota resets in ~{hours_left} hour(s), or paste your own API key in the sidebar."
         )
     else:
-        st.session_state.messages.append({"role": "user", "content": user_prompt})
-        with st.chat_message("user", avatar="🧑‍💻"):
-            st.markdown(user_prompt)
+        attachments, file_err = process_uploaded_files(uploaded_files)
+        if file_err:
+            st.error(file_err)
+        else:
+            if not user_text and attachments:
+                user_text = "Please analyze the attached file(s) and explain what you see."
 
-        with st.chat_message("assistant", avatar="⚡"):
-            try:
-                client = genai.Client(api_key=api_key)
-                history_steps = build_stateless_history(st.session_state.messages)
-                system_prompt = MODES[st.session_state.selected_mode]
+            st.session_state.messages.append({
+                "role": "user",
+                "content": user_text,
+                "attachments": attachments,
+            })
 
-                reply_text = st.write_stream(
-                    stream_ai_response(client, history_steps, system_prompt)
-                )
-                if not reply_text:
-                    reply_text = "I didn't receive a response. Please try asking again!"
+            with st.chat_message("user", avatar="🧑‍💻"):
+                if attachments:
+                    render_attachments(attachments)
+                st.markdown(user_text)
 
-                st.session_state.messages.append({"role": "assistant", "content": reply_text})
-                usage_record["last_msg_at"] = time.time()
-                if not using_own_key:
-                    usage_record["count"] += 1
+            with st.chat_message("assistant", avatar="⚡"):
+                try:
+                    client = genai.Client(api_key=api_key)
+                    history_steps = build_stateless_history(st.session_state.messages)
+                    system_prompt = MODES[st.session_state.selected_mode]
 
-            except Exception as e:
-                # Remove failed turn so history stays clean
-                st.session_state.messages.pop()
-                error_msg = str(e).lower()
-                if "429" in error_msg or "quota" in error_msg or "rate" in error_msg:
-                    st.error(
-                        "Next Gen AI is busy right now and hit the free API speed limit. "
-                        "Please wait 15–30 seconds and try again!"
+                    reply_text = st.write_stream(
+                        stream_ai_response(client, history_steps, system_prompt)
                     )
-                elif "api key" in error_msg or "401" in error_msg or "403" in error_msg:
-                    st.error("The API key appears invalid. Please check your Gemini API key.")
-                else:
-                    st.error(f"Something went wrong: {e}")
+                    if not reply_text:
+                        reply_text = "I didn't receive a response. Please try asking again!"
+
+                    st.session_state.messages.append({
+                        "role": "assistant",
+                        "content": reply_text,
+                    })
+                    usage_record["last_msg_at"] = time.time()
+                    if not using_own_key:
+                        usage_record["count"] += 1
+
+                except Exception as e:
+                    st.session_state.messages.pop()
+                    error_msg = str(e).lower()
+                    if "429" in error_msg or "quota" in error_msg or "rate" in error_msg:
+                        st.error(
+                            "Next Gen AI is busy right now and hit the speed limit. "
+                            "Please wait 15–30 seconds and try again!"
+                        )
+                    elif "api key" in error_msg or "401" in error_msg or "403" in error_msg:
+                        st.error("The API key appears invalid. Please check your key in Secrets or the sidebar.")
+                    else:
+                        st.error(f"Something went wrong: {e}")
 
 
 # ==========================================
@@ -305,7 +416,7 @@ if user_prompt:
 # ==========================================
 with st.sidebar:
     st.markdown("## ⚡ Next Gen AI")
-    st.caption("Free Public AI Assistant")
+    st.caption("Developed by **Rahan**")
 
     st.session_state.selected_mode = st.selectbox(
         "Choose AI Mode",
@@ -320,7 +431,6 @@ with st.sidebar:
 
     st.divider()
 
-    # Daily Usage Meter
     st.markdown("### 📊 Daily Free Quota")
     if st.session_state.custom_api_key.strip():
         st.success("Using your own API key (Unlimited)")
@@ -332,32 +442,32 @@ with st.sidebar:
 
     st.divider()
 
-    # Private Local Save / Resume (User holds their own data)
     with st.expander("💾 Save / Resume Chat (Local Only)"):
-        st.caption("We never store chats on our server. Save your chat locally to resume later.")
+        st.caption("We never store chats on our server. Save text history locally to resume later.")
         if st.session_state.messages:
+            export_data = [
+                {"role": m["role"], "content": m["content"]}
+                for m in st.session_state.messages
+            ]
             st.download_button(
                 label="⬇️ Download Chat (.json)",
-                data=json.dumps(st.session_state.messages, indent=2),
+                data=json.dumps(export_data, indent=2),
                 file_name="next_gen_ai_chat.json",
                 mime="application/json",
                 use_container_width=True,
             )
 
-        uploaded = st.file_uploader("Upload saved chat (.json)", type=["json"])
-        if uploaded is not None:
-            file_id = f"{uploaded.name}:{uploaded.size}"
+        uploaded_chat = st.file_uploader("Upload saved chat (.json)", type=["json"])
+        if uploaded_chat is not None:
+            file_id = f"{uploaded_chat.name}:{uploaded_chat.size}"
             if st.session_state.get("loaded_file_id") != file_id:
                 try:
-                    data = json.loads(uploaded.read().decode("utf-8"))
-                    valid = (
-                        isinstance(data, list)
-                        and all(
-                            isinstance(m, dict)
-                            and m.get("role") in ("user", "assistant")
-                            and isinstance(m.get("content"), str)
-                            for m in data
-                        )
+                    data = json.loads(uploaded_chat.read().decode("utf-8"))
+                    valid = isinstance(data, list) and all(
+                        isinstance(m, dict)
+                        and m.get("role") in ("user", "assistant")
+                        and isinstance(m.get("content"), str)
+                        for m in data
                     )
                     if valid:
                         st.session_state.messages = data
@@ -369,9 +479,9 @@ with st.sidebar:
                     st.error("Could not read that file.")
 
     with st.expander("🔑 Use Your Own API Key (Optional)"):
-        st.caption("Hit the daily limit? Paste your own free key from Google AI Studio.")
+        st.caption("Hit the daily limit? Paste your own API key to continue without limits.")
         st.session_state.custom_api_key = st.text_input(
-            "Gemini API Key",
+            "API Key",
             value=st.session_state.custom_api_key,
             type="password",
             placeholder="AIza...",
@@ -380,5 +490,5 @@ with st.sidebar:
     st.divider()
     st.caption(
         "🔒 **Privacy Notice:** Next Gen AI stores zero chats on any server or database. "
-        "Because this runs on Google's Free API tier, avoid entering passwords or private secrets."
+        "Please avoid uploading passwords, IDs, or private secrets."
     )
