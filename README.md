@@ -1,237 +1,247 @@
-# Next Gen AI
+# 🤖 Next Gen AI
 
-### One interface. Multiple AI engines. Smarter research.
+### One Interface. Multiple AI Engines. Smarter Research.
 
-**Next Gen AI** is an API-powered, multi-provider AI application developed by **Rahan**. It brings together multiple AI models, configurable reasoning, dynamic web research, code execution, and independent AI review in a unified conversational interface.
+**Next Gen AI** is an API-powered, multi-model AI platform created and developed by **Rahan**.
 
-The project explores a practical question: instead of relying on a single AI model, what can an application achieve by coordinating different models, tools, and verification stages?
+It combines multiple AI engines, configurable reasoning, dynamic web research, code execution, and independent AI evaluation into one unified conversational experience.
 
-\<p align="center">   \<a href="[https://next-generation-ai.streamlit.app/](https://next-generation-ai.streamlit.app/)">     \<strong>🚀 Try Next Gen AI — Live Demo\</strong>   \</a> \</p>
-
-\<p align="center">
-&#x20; \<a href="[https://github.com/MdRahan/next-gen-ai](https://github.com/MdRahan/next-gen-ai)">GitHub Repository\</a>
-&#x20; ·
-&#x20; \<a href="#features">Features\</a>
-&#x20; ·
-&#x20; \<a href="#architecture">Architecture\</a>
-\</p>
+The goal is simple: build a smarter AI system by coordinating multiple models, tools, and verification stages rather than relying on a single model.
 
 ---
 
-## Overview
+## 🚀 Live Application
 
-Next Gen AI is an AI application built around multiple model providers rather than a single fixed model.
+### [Launch Next Gen AI](https://next-generation-ai.streamlit.app/)
 
-It combines conversational AI with external research tools, optional code execution, and multi-stage answer evaluation. The application is designed to make model capabilities more useful through orchestration, tool integration, and additional verification.
+[GitHub Repository](https://github.com/MdRahan/next-gen-ai)
 
-The underlying language models are accessed through APIs. Next Gen AI does not claim to train or modify their underlying model weights.
+---
 
-## Features
+## 🧠 AI Model Lineup
 
-### 1. Multi-Provider AI Engine
+| Model | Description |
+|---|---|
+| **Next Gen AI Flash** | Fast, everyday AI assistance. |
+| **Next Gen AI Flagship** | Advanced reasoning and complex problem-solving. |
+| **Next Gen AI Flagship Pro** | Premium multi-model reasoning and independent evaluation. |
+| **Next Gen AI Flagship Ultra** | Advanced AI experience with powerful model routing and research capabilities. |
 
-- Multiple AI model providers integrated into one application.
-- Separate Flash and Flagship model experiences.
-- Provider routing and fallback mechanisms where configured.
-- Model-specific request handling and reasoning controls.
-- Configurable thinking levels, subject to individual provider capabilities.
+*Capabilities depend on the selected tier, model configuration, and available tools.*
+
+---
+
+## ✨ Features
+
+### 1. Multi-Model Intelligence
+- Multiple AI engines coordinated through one platform.
+- Dedicated Flash and Flagship experiences.
+- Intelligent model routing and fallback mechanisms.
+- Model-specific reasoning configurations.
+- Adjustable thinking levels.
+- Unified interface across different AI engines.
 
 ### 2. Dynamic Web Research
+- Research based on the user's actual question.
+- Multiple web-search and information-retrieval pathways.
+- News-oriented information retrieval.
+- Direct webpage reading and content extraction.
+- Retrieved evidence integrated into AI responses.
+- Optional model-controlled web search through supported integrations.
 
-- Search driven by the user's actual question rather than a small fixed collection of search topics.
-- Google Search grounding through supported Gemini integrations.
-- General web-search fallbacks.
-- News-oriented retrieval.
-- URL reading and source extraction.
-- Retrieved evidence can be supplied to the selected answer model.
+### 3. Multi-Stage Reasoning & Independent Review
+- Pre-flight task and edge-case analysis for eligible requests.
+- Independent evaluation using separate AI engines.
+- Structured review verdicts: PASS, REVISE, or UNCERTAIN.
+- Automatic correction attempts using reviewer feedback.
+- Targeted deterministic checks for selected mathematical and coding errors.
 
-### 3. Weather and Environmental Information
-
-- Structured weather retrieval through Open-Meteo.
-- Location-based weather queries.
-- Temperature, humidity, wind, precipitation, and other available weather information.
-- Air-quality information, including AQI and particulate matter where supported.
-
-### 4. Multi-Stage Reasoning and Review
-
-- Configurable reasoning effort.
-- Pre-flight task and edge-case checks for eligible requests.
-- Independent AI review through separate provider routes.
-- Review feedback can trigger an additional correction attempt.
-- Targeted deterministic checks for selected mathematical and coding issues.
-
-The review system is designed to catch potential mistakes, not to guarantee that every answer is correct.
-
-### 5. Code Execution
-
-- Supported code-interpreter integration.
-- Execution output can be incorporated into the response.
+### 4. Code Execution
+- Integrated code-interpreter capabilities through supported AI engines.
+- Execution results incorporated into responses.
 - Distinction between reported execution results and independently verified results.
 
-### 6. File and Conversation Support
+### 5. Weather & Environmental Intelligence
+- Location-based weather retrieval.
+- Current temperature and feels-like temperature.
+- Humidity, wind, and precipitation information.
+- Air-quality information, including AQI, PM2.5, and PM10 where supported.
 
+### 6. File & Conversation Management
 - File uploads for supported formats.
-- Image and document-aware workflows where supported by the selected model.
-- Conversation context and summarization.
-- Chat persistence and conversation import/export.
+- Image and document-aware workflows where supported.
+- Conversation context management and summarization.
+- Persistent chat history.
+- Conversation import and export.
 
-### 7. User Experience
-
-- Dedicated user and assistant message layouts.
+### 7. User Experience & Diagnostics
+- Dedicated user and AI message layouts.
 - Adjustable reasoning settings.
-- Response copying, retrying, and continuation.
-- Request and provider diagnostics.
-- A unified conversational interface.
+- Copy, retry, and continue response controls.
+- Model and request diagnostics.
+- Performance and timing information.
 
 ---
 
-## Architecture
+## 🏗️ System Architecture
 
-Next Gen AI uses an orchestration-based architecture.
+Next Gen AI uses a multi-stage orchestration architecture.
 
 ```text
-                   USER
-                     |
-                     v
-             NEXT GEN AI INTERFACE
-                     |
-                     v
-             REQUEST ORCHESTRATOR
-                     |
-          +----------+----------+
-          |          |          |
-          v          v          v
-       Context    Research    Task Checks
-       Manager    Layer       & Routing
-          |          |          |
-          +----------+----------+
-                     |
-                     v
-              AI MODEL ROUTER
-                     |
-          +----------+----------+
-          |          |          |
-          v          v          v
-       Gemini    OpenRouter    Groq
-          |          |          |
-          +----------+----------+
-                     |
-                     v
-              RESPONSE GENERATION
-                     |
-                     v
-              INDEPENDENT REVIEW
-                     |
-               +-----+-----+
-               |           |
-              PASS        REVISE
-               |           |
-               |       CORRECTION
-               |           |
-               +-----+-----+
-                     |
-                     v
-               FINAL RESPONSE
+                         USER
+                           |
+                           v
+                     NEXT GEN AI
+                       INTERFACE
+                           |
+                           v
+                    INTELLIGENCE CORE
+                           |
+              +------------+------------+
+              |            |            |
+              v            v            v
+           CONTEXT      RESEARCH       TASK
+           MANAGER       ENGINE      ANALYSIS
+              |            |            |
+              +------------+------------+
+                           |
+                           v
+                       MODEL ROUTER
+                           |
+              +------------+------------+
+              |            |            |
+              v            v            v
+            FLASH       FLAGSHIP     FLAGSHIP PRO
+                           |
+                     FLAGSHIP ULTRA
+                           |
+                           v
+                   RESPONSE GENERATION
+                           |
+                           v
+                    INDEPENDENT REVIEW
+                           |
+                      +----+----+
+                      |         |
+                     PASS      REVISE
+                      |         |
+                      |     CORRECTION
+                      |         |
+                      +----+----+
+                           |
+                           v
+                     FINAL RESPONSE
 ```
 
-*This is a conceptual representation. Actual routing, available tools, and review stages depend on the selected model, provider configuration, and request.*
+*Conceptual architecture. Actual routing and processing stages depend on the selected tier and request.*
 
-## Technology
+---
 
-The project uses an API-based architecture with technologies and services including:
+## 🛠️ Technology
 
-| Technology / Service     | Purpose                                     |
-| ------------------------ | ------------------------------------------- |
-| Python                   | Application logic                           |
-| Streamlit                | Interactive application interface           |
-| Google Gemini API        | AI inference and supported search grounding |
-| OpenRouter API           | Multi-model access and routing              |
-| Groq API                 | AI inference and supported code execution   |
-| Open-Meteo               | Weather and environmental data              |
-| External search services | Web research and information retrieval      |
+| Technology | Purpose |
+|---|---|
+| Python | Core application logic |
+| Streamlit | Interactive web interface |
+| Multi-model AI APIs | Language intelligence and reasoning |
+| AI routing infrastructure | Model selection and orchestration |
+| External research services | Dynamic web intelligence |
+| Open-Meteo | Weather and environmental information |
 
-Availability and functionality depend on provider APIs, model support, account limits, and configuration.
+The underlying AI models are accessed through APIs. Next Gen AI focuses on orchestration and application-level intelligence rather than training the underlying model weights.
 
-## Live Application
+---
 
-The hosted application is the easiest way to experience Next Gen AI.
+## 💻 Run Locally
 
-[**Open Next Gen AI**](YOUR_DEPLOYED_APP_URL)
+### 1. Clone the repository
 
-No local installation is required to use the hosted version.
+```bash
+git clone https://github.com/MdRahan/next-gen-ai.git
+cd next-gen-ai
+```
 
-## Running Locally
+### 2. Install dependencies
 
-For developers who want to explore the application source:
+```bash
+pip install -r requirements.txt
+```
 
-1. Clone the repository.
+### 3. Configure API credentials
 
-   ```bash
-   git clone https://github.com/MdRahan/next-gen-ai.git
-   cd next-gen-ai
-   ```
+Configure the credentials required by your selected AI engines and external services.
 
-2. Install the dependencies specified by the project.
+For Streamlit deployments, use Streamlit Secrets. Never commit API keys or private credentials to GitHub.
 
-   ```bash
-   pip install -r requirements.txt
-   ```
+### 4. Start the application
 
-3. Configure the required API credentials using Streamlit secrets or environment variables, according to the application's configuration.
+```bash
+streamlit run app.py
+```
 
-4. Start the Streamlit application.
+---
 
-   ```bash
-   streamlit run app.py
-   ```
+## 🔐 Security & Reliability
 
-*Note: Local execution requires the project's dependency file and valid credentials for the providers and services you intend to use.*
+- Secure API credential handling.
+- Input validation and untrusted-content safeguards.
+- URL retrieval protections against private and internal network destinations.
+- Configurable usage limits.
+- Independent AI review for eligible requests.
+- Targeted deterministic verification.
 
-## API Configuration and Security
+AI review and automated checks reduce certain risks but do not guarantee that every response is correct.
 
-Next Gen AI connects to external AI providers and services.
+---
 
-- API credentials should be stored securely.
-- Never commit API keys, tokens, passwords, or private credentials to GitHub.
-- Use Streamlit secrets or an appropriate environment-variable configuration.
-- Provider usage limits and pricing are determined by the respective services.
-- Optional paid integrations should be enabled deliberately.
-- External search results and uploaded content should be treated as untrusted input.
-
-## Important Limitations
+## ⚠️ Limitations
 
 Next Gen AI is an actively developed project.
 
-- Different models have different reasoning and tool capabilities.
-- Provider availability, API limits, and fallback behavior can affect responses.
-- Web research may occasionally return incomplete or outdated information.
-- Independent AI review reduces some risks but does not guarantee correctness.
-- Deterministic verification currently covers selected cases rather than all mathematical or programming problems.
-- AI-generated answers should be independently checked when accuracy is important.
-
-## Project Vision
-
-The long-term goal is to explore how multiple AI systems can work together through structured orchestration, external tools, independent evaluation, and evidence-based correction.
-
-Rather than treating a language model as the entire product, Next Gen AI treats the application around the model as an important part of building a useful AI system.
-
-The project will continue evolving as new models, tools, and evaluation techniques become available.
-
-## Developer
-
-**Rahan**
-Creator and Developer of Next Gen AI
-
-- GitHub: [@MdRahan](https://github.com/MdRahan)
-- Repository: [next-gen-ai](https://github.com/MdRahan/next-gen-ai)
-
-## Acknowledgements
-
-Next Gen AI builds upon publicly available AI models, APIs, and developer services. Their respective providers retain ownership of their services, models, and trademarks.
+- AI capabilities vary between model tiers.
+- Reasoning configurations depend on underlying model support.
+- External research can return incomplete or outdated information.
+- Provider availability and API limits can affect performance.
+- Verification covers selected cases rather than every possible mathematical or programming problem.
 
 ---
 
-\<p align="center">
-&#x20; \<strong>Next Gen AI\</strong>\<br>
-&#x20; Built by Rahan.
-\</p>
+## 🎯 Project Vision
+
+The vision behind Next Gen AI is to build an intelligent platform where multiple AI engines, research tools, and verification systems work together.
+
+The project explores:
+
+- Multi-model collaboration.
+- Dynamic access to external information.
+- Structured reasoning and task analysis.
+- Independent AI evaluation.
+- Automated correction.
+- Tool-assisted computation.
+- Evidence-based response generation.
+
+**The goal is not simply to connect AI models. It is to build a smarter system around them.**
+
+---
+
+## 👨‍💻 Creator & Developer
+
+**Rahan**
+
+Creator and Developer of Next Gen AI.
+
+- GitHub: [@MdRahan](https://github.com/MdRahan)
+- Repository: [Next Gen AI](https://github.com/MdRahan/next-gen-ai)
+- Live Application: [next-generation-ai.streamlit.app](https://next-generation-ai.streamlit.app/)
+
+---
+
+## 🙌 Acknowledgements
+
+Next Gen AI builds upon AI models, APIs, open-source technologies, and external developer services. Their respective owners retain ownership of their models, services, and trademarks.
+
+---
+
+### Next Gen AI
+
+**Built with ambition. Designed for intelligence. Developed by Rahan.**
