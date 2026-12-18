@@ -226,7 +226,7 @@ The project explores:
 
 ## 👨‍💻 Creator & Developer
 
-**Rahan**
+**Md Rakibul Islam Rahan**
 
 Creator and Developer of Next Gen AI.
 
@@ -244,4 +244,4 @@ Next Gen AI builds upon AI models, APIs, open-source technologies, and external 
 
 ### Next Gen AI
 
-**Built with ambition. Designed for intelligence. Developed by Rahan.**
+**Built with ambition. Designed for intelligence. Developed by Md Rakibul Islam Rahan.**
