@@ -2208,7 +2208,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                     elif is_quota_error(e):
                         st.warning("All AI engines hit rate limits at once. Wait 15–30 seconds and try again!")
                     else:
-                        st.warning("Could not complete that request right now. Check Engine Diagnostics in the sidebar!")
+                        st.warning("Could not complete that request right now. Please try again later!")
 
 
 # ==========================================
@@ -2271,13 +2271,9 @@ with st.sidebar:
 
     st.divider()
 
-    with st.expander("🔧 Engine Diagnostics"):
-        if st.session_state.last_engine_diag:
-            st.code(st.session_state.last_engine_diag, language="text")
-        else:
-            st.caption("No errors or fallbacks recorded yet in this session.")
 
-    with st.expander("💾 Save / Resume Chat (Local Only)"):
+
+ with st.expander("💾 Save / Resume Chat (Local Only)"):
         st.caption("Chats auto-save in your browser. You can also export/import a backup file.")
         if st.session_state.messages:
             export_payload = {
