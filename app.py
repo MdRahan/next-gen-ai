@@ -2271,7 +2271,7 @@ with st.sidebar:
 
     st.divider()
     
-  with st.expander("💾 Save / Resume Chat (Local Only)"):
+    with st.expander("💾 Save / Resume Chat (Local Only)"):
         st.caption("Chats auto-save in your browser. You can also export/import a backup file.")
         if st.session_state.messages:
             export_payload = {
