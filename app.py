@@ -1,8 +1,10 @@
 import datetime
+import html as html_lib
 import json
 import os
 import re
 import time
+import urllib.request
 import uuid
 import streamlit as st
 import streamlit.components.v1 as components
@@ -140,13 +142,11 @@ st.markdown(
 FAST_MODEL = "gemini-3.5-flash-lite"
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-# Confirmed live OpenRouter models: Flagship Ultra (GLM 5.3) -> Flagship Pro (Neo 3 / Particle-1) -> Auto
 OR_ULTRA_PRIMARY = "z-ai/glm-5.3:free"
 OR_PRO_NEO3 = "nvidia/nemotron-3-ultra-550b-a55b:free"
 OR_PRO_PARTICLE = "particle-ai/particle-1:free"
 OR_FREE_ROUTER = "openrouter/free"
 
-# Flagship (Groq active production + backup models)
 GROQ_FLAGSHIP_PRIMARY = "openai/gpt-oss-120b"
 GROQ_FLAGSHIP_QWEN = "qwen/qwen3.8-27b"
 GROQ_FLAGSHIP_BACKUP = "openai/gpt-oss-20b"
@@ -159,9 +159,7 @@ LOCAL_STORAGE_KEY = "next_gen_ai_chat_v1"
 
 MAX_AUTO_PARTS = 4
 OR_TOTAL_DEADLINE_SEC = 210.0
-# Dead-queue guard triggers ONLY when 0 chunks arrive at all
 DEAD_QUEUE_BY_LEVEL = {"Low": 20.0, "Medium": 30.0, "High": 45.0}
-# Active-thinking ceiling applies while reasoning chunks ARE streaming (never cuts off mid-output)
 ACTIVE_THINK_BY_LEVEL = {"Low": 30.0, "Medium": 65.0, "High": 120.0}
 
 DAILY_FREE_LIMIT = 30
@@ -501,38 +499,91 @@ def update_shared_memory(gemini_client, groq_client):
             pass
 
 
-def fetch_web_briefing_for_deep(gemini_client, user_text: str, sources_out: list[dict]) -> str:
-    if not gemini_client:
+def fetch_url_fallback_text(user_text: str, sources_out: list[dict]) -> str:
+    urls = URL_REGEX.findall(user_text)
+    if not urls:
         return ""
+    snippets = []
+    for raw_url in urls[:2]:
+        clean_url = raw_url.rstrip(".,);]>\"'")
+        try:
+            req = urllib.request.Request(
+                clean_url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; NextGenAI/1.0)"},
+            )
+            with urllib.request.urlopen(req, timeout=8.0) as resp:
+                raw_html = resp.read(150000).decode("utf-8", errors="replace")
+            no_script = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw_html, flags=re.DOTALL | re.IGNORECASE)
+            plain = html_lib.unescape(re.sub(r"<[^>]+>", " ", no_script))
+            plain = " ".join(plain.split())
+            if plain:
+                snippets.append(f"[URL Content from {clean_url}]:\n{plain[:2200]}")
+                if not any(s.get("url") == clean_url for s in sources_out):
+                    sources_out.append({"title": clean_url, "url": clean_url})
+        except Exception:
+            continue
+    return "\n\n".join(snippets)
+
+
+def fetch_web_briefing_for_deep(
+    gemini_client, user_text: str, sources_out: list[dict], diag_out: list[str]
+) -> str:
+    """
+    Uses the same proven streaming + part.text extraction as Flash so ThinkingConfig + GoogleSearch
+    never drops text, with automatic fallback for pasted URLs.
+    """
+    if not gemini_client:
+        return fetch_url_fallback_text(user_text, sources_out)
+
     today_str = datetime.datetime.now(datetime.timezone.utc).strftime("%B %d, %Y")
-    tools = [types.Tool(google_search=types.GoogleSearch())]
-    if contains_url(user_text):
-        tools.append(types.Tool(url_context=types.UrlContext()))
+    has_url = contains_url(user_text)
+    tools_full = [types.Tool(google_search=types.GoogleSearch())]
+    if has_url:
+        tools_full.append(types.Tool(url_context=types.UrlContext()))
 
     prompt = (
         f"Today is {today_str} (UTC). Search the live web and read any URLs in the user's query "
         "to gather accurate, up-to-date facts, headlines, dates, numbers, and key details. "
-        "Return a rich, well-organized factual briefing with specific details and dates.\n\n"
+        "Return a rich, factual briefing in clear bullet points.\n\n"
         f"User Query: {user_text}"
     )
-    try:
-        res = gemini_client.models.generate_content(
-            model=FAST_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                tools=tools,
-                thinking_config=types.ThinkingConfig(thinking_level="LOW"),
-                max_output_tokens=2048,
-            ),
-        )
-        seen_urls = set()
-        extract_sources_from_response(res, seen_urls, sources_out)
-        if getattr(res, "text", None) and res.text.strip():
-            return res.text.strip()[:4500]
-        if sources_out:
-            return "\n".join(f"- {s['title']} ({s['url']})" for s in sources_out[:8])
-    except Exception as e:
-        st.session_state.last_engine_diag = f"Web briefing skipped -> {format_short_err(e)}"
+
+    attempts = [(tools_full, "LOW"), ([types.Tool(google_search=types.GoogleSearch())], "MINIMAL")]
+    seen_urls = set()
+
+    for tools_cfg, t_lvl in attempts:
+        chunks = []
+        try:
+            stream = gemini_client.models.generate_content_stream(
+                model=FAST_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    tools=tools_cfg,
+                    thinking_config=types.ThinkingConfig(thinking_level=t_lvl),
+                    max_output_tokens=2048,
+                ),
+            )
+            for chunk in stream:
+                extract_sources_from_response(chunk, seen_urls, sources_out)
+                for cand in (getattr(chunk, "candidates", None) or []):
+                    content = getattr(cand, "content", None)
+                    for part in (getattr(content, "parts", None) or []):
+                        if getattr(part, "thought", False):
+                            continue
+                        if getattr(part, "text", None):
+                            chunks.append(part.text)
+            text_out = "".join(chunks).strip()
+            if text_out:
+                return text_out[:4500]
+        except Exception as e:
+            diag_out.append(f"Web briefing ({t_lvl}): {format_short_err(e)}")
+            time.sleep(0.3)
+
+    url_fb = fetch_url_fallback_text(user_text, sources_out)
+    if url_fb:
+        return url_fb
+    if sources_out:
+        return "\n".join(f"- {s['title']} ({s['url']})" for s in sources_out[:8])
     return ""
 
 
@@ -540,7 +591,6 @@ def build_preflight_blueprint(
     gemini_client,
     user_text: str,
     attachments: list[dict],
-    web_briefing: str,
     sandbox_report: str,
 ) -> tuple[str, float]:
     if not gemini_client:
@@ -553,8 +603,6 @@ def build_preflight_blueprint(
             file_context += f"\n[File: {att['name']}]\n{att['text'][:3000]}\n"
 
     task_blob = user_text[:4000] + file_context
-    if web_briefing:
-        task_blob += f"\n\n[Live Facts]:\n{web_briefing[:1200]}"
     if sandbox_report:
         task_blob += f"\n\n[Python Sandbox Output]:\n{sandbox_report[:1200]}"
 
@@ -573,7 +621,7 @@ def build_preflight_blueprint(
             model=FAST_MODEL,
             contents=prompt,
             config=types.GenerateContentConfig(
-                thinking_config=types.ThinkingConfig(thinking_level="HIGH"),
+                thinking_config=types.ThinkingConfig(thinking_level="LOW"),
                 max_output_tokens=900,
             ),
         )
@@ -590,10 +638,6 @@ def verify_and_polish_if_needed(
     sandbox_report: str,
     blueprint_notes: str,
 ) -> tuple[str | None, float]:
-    """
-    Objective Error-Proofing Critic for complex High-thinking answers.
-    Only intervenes if it detects concrete math, logic, code, or missed-requirement errors.
-    """
     if (
         not gemini_client
         or not draft_answer.strip()
@@ -651,10 +695,6 @@ def parse_python_code_arg(raw_arg: str) -> str:
 def run_groq_code_sandbox(
     groq_client, user_text: str, attachments: list[dict], code_runs_out: list[dict]
 ) -> str:
-    """
-    Executes Python via Groq's code_interpreter sandbox and hands ONLY
-    raw Python code + verified stdout back to Flagship Ultra / Pro.
-    """
     if not groq_client:
         return ""
     file_snippets = ""
@@ -817,7 +857,6 @@ def build_openai_messages(
     blueprint_notes: str = "",
     continue_mode: bool = False,
     compact_history: bool = False,
-    web_expected: bool = False,
 ) -> list[dict]:
     start_idx = min(st.session_state.summarized_upto, max(0, len(messages) - RECENT_KEEP_TURNS))
     recent = messages[start_idx:]
@@ -857,11 +896,6 @@ def build_openai_messages(
                     "\n\n[LIVE WEB & URL RESULTS — ALREADY RETRIEVED FOR YOU]:\n"
                     f"{wb}\n"
                     "[END OF LIVE RESULTS — Do NOT emit <tool> or web_search calls. Answer directly using these facts.]"
-                )
-            elif web_expected:
-                text_body += (
-                    "\n\n[LIVE WEB SEARCH NOTE: Live results were unavailable this turn. "
-                    "Do NOT emit <tool> or web_search tags—answer clearly from verified knowledge or note what real-time data is unavailable.]"
                 )
             if sr:
                 text_body += (
@@ -907,7 +941,6 @@ def extract_sources_from_response(resp_obj, seen_urls: set, sources_out: list[di
 
 
 def is_auth_error(err: Exception) -> bool:
-    """Only flags true API key / authentication failures — never 403 policy or 429 rate-limit blocks."""
     msg = str(err).lower()
     return any(
         tok in msg
@@ -948,12 +981,6 @@ def stream_openrouter_deep(
     meta_out: dict,
     pre_think_sec: float = 0.0,
 ):
-    """
-    Flagship Ultra (GLM 5.3) -> Flagship Pro (Neo 3 Ultra / Particle-1 / OpenRouter Auto).
-    - Strips <think>, <tool>, and <tool_call> tags seamlessly.
-    - Rejects tool-only responses and steps cleanly to the next model.
-    - Dead-queue guard fires ONLY if 0 chunks arrive within dead_queue_sec.
-    """
     effort_std = thinking_label.lower()
     effort_glm53 = "low" if thinking_label in ("Low", "Medium") else "high"
     max_toks = {"Low": 8192, "Medium": 16384, "High": 24576}.get(thinking_label, 16384)
@@ -1182,11 +1209,6 @@ def stream_groq_deep(
     pre_think_sec: float = 0.0,
     badge_prefix: str = "🧠 Flagship",
 ):
-    """
-    Groq Flagship engine with strict 8K TPM protection:
-    - Capped max_completion_tokens (2048 Low / 2560 Medium / 3072 High) to prevent 429 output-TPM errors.
-    - Never sends unsupported reasoning_effort to qwen/qwen3.8-27b.
-    """
     effort = thinking_label.lower()
     base_max_toks = {"Low": 2048, "Medium": 2560, "High": 3072}.get(thinking_label, 2560)
 
@@ -1298,18 +1320,22 @@ def stream_gemini_flash(
     meta_out: dict,
     badge_override: str = "",
 ):
-    tools = []
-    if use_web:
-        tools.append(types.Tool(google_search=types.GoogleSearch()))
-        if has_url:
-            tools.append(types.Tool(url_context=types.UrlContext()))
+    search_only = [types.Tool(google_search=types.GoogleSearch())] if use_web else []
+    tools = list(search_only)
+    if use_web and has_url:
+        tools.append(types.Tool(url_context=types.UrlContext()))
 
     level_api = thinking_label.upper()
-    attempts = [(level_api, tools, 0.8), (level_api, tools, 0.4)]
-    if tools:
-        attempts.append(("LOW", [], 0.0))
+    attempts = [(level_api, tools, 0.7)]
+    if use_web and has_url:
+        attempts.append((level_api, search_only, 0.4))
+    if use_web:
+        attempts.append(("LOW", search_only, 0.2))
+    else:
+        attempts.append(("LOW", [], 0.2))
 
     seen_urls = set()
+    flash_errs = []
     last_err = None
     for idx, (level, active_tools, wait_sec) in enumerate(attempts):
         if idx > 0:
@@ -1370,13 +1396,17 @@ def stream_gemini_flash(
                 meta_out["brand_tier"] = "flash"
                 meta_out["truncated"] = ("MAX_TOKENS" in str(finish_reason).upper())
                 meta_out["engine_used"] = f"Flash ({FAST_MODEL})"
+                if flash_errs:
+                    meta_out["flash_notes"] = flash_errs
                 return
 
+            flash_errs.append(f"Attempt {idx+1}: empty stream")
             if idx < len(attempts) - 1:
                 time.sleep(wait_sec)
                 continue
         except Exception as e:
             last_err = e
+            flash_errs.append(f"Attempt {idx+1}: {format_short_err(e)}")
             if yielded_chars > 200:
                 think_sec = round((first_token_at or time.time()) - req_start, 1)
                 base_badge = badge_override or f"⚡ Flash • {thinking_label}"
@@ -1390,11 +1420,13 @@ def stream_gemini_flash(
             if idx < len(attempts) - 1:
                 time.sleep(wait_sec)
                 continue
+            st.session_state.last_engine_diag = "Flash error -> " + " | ".join(flash_errs)
             raise
 
     if last_err:
+        st.session_state.last_engine_diag = "Flash error -> " + " | ".join(flash_errs)
         raise last_err
-        # --- PART 2 ---
+# --- PART 2 ---
 def render_attachments(attachments: list[dict]):
     for att in attachments:
         if att["kind"] == "image" and "raw_bytes" in att:
@@ -1634,6 +1666,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                 placeholder = st.empty()
                 sources_found = []
                 code_runs_found = []
+                web_diags = []
                 meta_out = {
                     "badge": "",
                     "brand_tier": "",
@@ -1689,14 +1722,19 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                         else ""
                     )
 
-                    # Step 1: Web grounding
+                    # Step 1: Web grounding for Flagship
                     use_web = False if is_continue_mode else needs_web_search(user_text, attachments, web_on)
                     web_briefing = ""
-                    if is_deep_choice and not turn_has_binary and use_web and gemini_client:
-                        placeholder.markdown("🌐 *Searching live web & gathering facts...*")
-                        web_briefing = fetch_web_briefing_for_deep(gemini_client, user_text, sources_found)
+                    force_flash_for_web = False
+                    if is_deep_choice and not turn_has_binary and use_web:
+                        placeholder.markdown("🌐 *Searching live web & reading links...*")
+                        web_briefing = fetch_web_briefing_for_deep(
+                            gemini_client, user_text, sources_found, web_diags
+                        )
+                        if not web_briefing.strip() and gemini_client:
+                            force_flash_for_web = True
 
-                    # Step 2: Python Code Execution Sandbox (Flagship executes -> hands verified stdout to Ultra/Pro)
+                    # Step 2: Python Code Execution Sandbox (Flagship executes -> hands stdout to Ultra/Pro)
                     sandbox_report = ""
                     sandbox_sec = 0.0
                     if is_deep_choice and not is_continue_mode and not turn_has_binary and code_exec_on and groq_client:
@@ -1705,20 +1743,21 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                         sandbox_report = run_groq_code_sandbox(groq_client, user_text, attachments, code_runs_found)
                         sandbox_sec = round(time.time() - t_sb, 1)
 
-                    # Step 3: Pre-Flight Multi-Step Blueprint & Edge-Case Checklist (High + complex tasks)
+                    # Step 3: Pre-Flight Blueprint (only on non-web complex High tasks to save Search RPM)
                     blueprint_notes = ""
                     blueprint_sec = 0.0
                     if (
                         is_deep_choice
                         and not is_continue_mode
                         and not turn_has_binary
+                        and not use_web
                         and thinking_choice == "High"
                         and complex_flag
                         and gemini_client
                     ):
                         placeholder.markdown("🧭 *Mapping requirements, edge cases & verification checks...*")
                         blueprint_notes, blueprint_sec = build_preflight_blueprint(
-                            gemini_client, user_text, attachments, web_briefing, sandbox_report
+                            gemini_client, user_text, attachments, sandbox_report
                         )
 
                     pre_think_total = round(sandbox_sec + blueprint_sec, 1)
@@ -1737,7 +1776,12 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
 
                         part_text = ""
                         try:
-                            if is_deep_choice and or_client and not turn_has_binary:
+                            if (
+                                is_deep_choice
+                                and or_client
+                                and not turn_has_binary
+                                and not force_flash_for_web
+                            ):
                                 if part_num == 1 and not is_continue_mode:
                                     if sandbox_report:
                                         placeholder.markdown("🧠 *Handing verified Python results to Flagship Ultra / Pro...*")
@@ -1756,7 +1800,6 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                     blueprint_notes=(blueprint_notes if not cont_flag else ""),
                                     continue_mode=cont_flag,
                                     compact_history=False,
-                                    web_expected=(use_web and not cont_flag),
                                 )
                                 try:
                                     for ev_type, payload in stream_openrouter_deep(
@@ -1790,7 +1833,6 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                             sandbox_report=sandbox_report,
                                             blueprint_notes=blueprint_notes,
                                             compact_history=True,
-                                            web_expected=use_web,
                                         )
                                         try:
                                             for ev_type, payload in stream_groq_deep(
@@ -1838,7 +1880,12 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                     elif groq_failed and not part_text.strip():
                                         raise
 
-                            elif is_deep_choice and groq_client and not turn_has_binary:
+                            elif (
+                                is_deep_choice
+                                and groq_client
+                                and not turn_has_binary
+                                and not force_flash_for_web
+                            ):
                                 if part_num == 1 and not is_continue_mode:
                                     placeholder.markdown(
                                         "🧠 *Flagship thinking deeply...*" if thinking_choice == "High" else "⚡ *Generating Flagship response...*"
@@ -1854,7 +1901,6 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                     blueprint_notes=(blueprint_notes if not cont_flag else ""),
                                     continue_mode=cont_flag,
                                     compact_history=True,
-                                    web_expected=(use_web and not cont_flag),
                                 )
                                 try:
                                     for ev_type, payload in stream_groq_deep(
@@ -1905,7 +1951,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                         placeholder.markdown(
                                             "🌐 *Flash searching web & reading link...*"
                                             if contains_url(user_text)
-                                            else "🌐 *Flash searching web...*"
+                                            else "🌐 *Flash searching live web...*"
                                         )
                                     elif thinking_choice == "High" or turn_has_binary:
                                         placeholder.markdown("⚡ *Flash thinking...*")
@@ -1915,17 +1961,27 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                     placeholder.markdown(f"{accumulated_reply}\n\n⚡ *Continuing full response...*")
 
                                 contents = build_gemini_contents(working_msgs, continue_mode=cont_flag)
-                                vision_badge = f"⚡ Flash Vision • {thinking_choice}" if (is_deep_choice and turn_has_binary) else ""
+                                if is_deep_choice and turn_has_binary:
+                                    custom_badge = f"⚡ Flash Vision • {thinking_choice}"
+                                elif force_flash_for_web:
+                                    custom_badge = f"⚡ Flash (Live Web) • {thinking_choice}"
+                                    meta_out["fallback_note"] = "Routed through Flash for live web retrieval."
+                                else:
+                                    custom_badge = ""
+
+                                flash_sys = build_system_prompt(
+                                    MODEL_PROMPTS[FLASH_OPTION], thinking_choice, is_deep=False
+                                )
                                 for ev_type, payload in stream_gemini_flash(
                                     gemini_client,
                                     contents,
-                                    full_sys_prompt,
+                                    flash_sys,
                                     thinking_choice,
                                     (use_web and not cont_flag),
                                     contains_url(user_text),
                                     sources_found,
                                     meta_out,
-                                    badge_override=vision_badge,
+                                    badge_override=custom_badge,
                                 ):
                                     if ev_type == "reset":
                                         part_text = ""
@@ -1945,11 +2001,12 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                         if not part_text:
                             break
 
-                        # Post-generation Error-Proofing Audit on High + complex tasks for Pro / Flagship
+                        # Post-generation Error-Proofing Audit on High + non-web complex tasks for Pro / Flagship
                         if (
                             part_num == 1
                             and not is_continue_mode
                             and is_deep_choice
+                            and not use_web
                             and thinking_choice == "High"
                             and complex_flag
                             and meta_out.get("brand_tier") in ("pro", "flagship")
@@ -1976,14 +2033,17 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                         time.sleep(0.6)
 
                     if accumulated_reply.strip():
-                        if not meta_out.get("fallback_note") and meta_out.get("engine_used"):
-                            or_errs = meta_out.get("or_errors") or []
-                            if or_errs:
-                                st.session_state.last_engine_diag = (
-                                    f"Active engine: {meta_out['engine_used']} | Earlier skips: " + " | ".join(or_errs)
-                                )
-                            else:
-                                st.session_state.last_engine_diag = f"Active engine: {meta_out['engine_used']}"
+                        diag_parts = []
+                        if meta_out.get("engine_used"):
+                            diag_parts.append(f"Active engine: {meta_out['engine_used']}")
+                        if web_diags:
+                            diag_parts.append("Web notes: " + " | ".join(web_diags))
+                        if meta_out.get("or_errors"):
+                            diag_parts.append("Earlier skips: " + " | ".join(meta_out["or_errors"]))
+                        if meta_out.get("flash_notes"):
+                            diag_parts.append("Flash notes: " + " | ".join(meta_out["flash_notes"]))
+                        if diag_parts:
+                            st.session_state.last_engine_diag = "\n".join(diag_parts)
 
                         if is_continue_mode:
                             st.session_state.messages[-1]["content"] = accumulated_reply
@@ -2165,6 +2225,5 @@ if (
         st.session_state.ls_last_saved_ver = ver
     except Exception:
         pass
-
 
 # --- END OF PART 1 (PASTE PART 2 DIRECTLY BELOW THIS LINE) ---
