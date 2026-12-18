@@ -248,6 +248,6 @@ Next Gen AI builds upon AI models, APIs, open-source technologies, and external 
 
 ---
 
-##LICENSE
+### LICENSE
 
 **This project is licensed under MIT License. Check the LICENSE file for more information.
