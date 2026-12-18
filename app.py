@@ -432,6 +432,16 @@ def current_turn_has_binary_media(attachments: list[dict]) -> bool:
     return any(att.get("kind") in ("image", "document") and "raw_bytes" in att for att in attachments)
 
 
+def strip_leaked_tool_tags(text: str) -> str:
+    cleaned = re.sub(
+        r"<tool(?:_call)?>.*?</tool(?:_call)?>",
+        "",
+        text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    return cleaned.strip()
+
+
 def update_shared_memory(gemini_client, groq_client):
     msgs = st.session_state.messages
     if len(msgs) <= SUMMARY_TRIGGER_LEN:
@@ -500,9 +510,9 @@ def fetch_web_briefing_for_deep(gemini_client, user_text: str, sources_out: list
         tools.append(types.Tool(url_context=types.UrlContext()))
 
     prompt = (
-        f"Today is {today_str} (UTC). Search the live web (and read any URLs in the query) "
-        "to gather accurate, up-to-date facts, dates, numbers, and key findings for this question. "
-        "Return a concise factual briefing in bullet points.\n\n"
+        f"Today is {today_str} (UTC). Search the live web and read any URLs in the user's query "
+        "to gather accurate, up-to-date facts, headlines, dates, numbers, and key details. "
+        "Return a rich, well-organized factual briefing with specific details and dates.\n\n"
         f"User Query: {user_text}"
     )
     try:
@@ -512,14 +522,17 @@ def fetch_web_briefing_for_deep(gemini_client, user_text: str, sources_out: list
             config=types.GenerateContentConfig(
                 tools=tools,
                 thinking_config=types.ThinkingConfig(thinking_level="LOW"),
+                max_output_tokens=2048,
             ),
         )
         seen_urls = set()
         extract_sources_from_response(res, seen_urls, sources_out)
-        if getattr(res, "text", None):
-            return res.text.strip()[:3500]
-    except Exception:
-        pass
+        if getattr(res, "text", None) and res.text.strip():
+            return res.text.strip()[:4500]
+        if sources_out:
+            return "\n".join(f"- {s['title']} ({s['url']})" for s in sources_out[:8])
+    except Exception as e:
+        st.session_state.last_engine_diag = f"Web briefing skipped -> {format_short_err(e)}"
     return ""
 
 
@@ -742,7 +755,15 @@ def build_system_prompt(base_prompt: str, thinking_label: str, is_deep: bool) ->
             "and fact before delivering a complete, accurate final response.]"
         )
 
-    return f"{base_prompt}\n\nCurrent Date (UTC): {today_str}.{memory_block}{depth_note}"
+    no_tool_rule = ""
+    if is_deep:
+        no_tool_rule = (
+            "\n\n[CRITICAL OUTPUT FORMAT RULE]: You have NO callable XML/JSON tool interface in this chat. "
+            "NEVER output `<tool>`, `</tool>`, `<tool_call>`, `web_search`, or JSON tool-invocation blocks. "
+            "Any live web search, URL reading, or Python execution has ALREADY been completed and provided in the user message."
+        )
+
+    return f"{base_prompt}\n\nCurrent Date (UTC): {today_str}.{memory_block}{depth_note}{no_tool_rule}"
 
 
 def build_gemini_contents(messages: list[dict], continue_mode: bool = False) -> list[types.Content]:
@@ -796,6 +817,7 @@ def build_openai_messages(
     blueprint_notes: str = "",
     continue_mode: bool = False,
     compact_history: bool = False,
+    web_expected: bool = False,
 ) -> list[dict]:
     start_idx = min(st.session_state.summarized_upto, max(0, len(messages) - RECENT_KEEP_TURNS))
     recent = messages[start_idx:]
@@ -827,11 +849,20 @@ def build_openai_messages(
                 text_body = "...(earlier part omitted)\n" + text_body[-max_hist:]
 
         if not continue_mode and idx == len(recent) - 1 and role == "user":
-            wb = web_briefing[:1200] if compact_history else web_briefing
+            wb = web_briefing[:1400] if compact_history else web_briefing
             sr = sandbox_report[:1400] if compact_history else sandbox_report
             bp = blueprint_notes[:1000] if compact_history else blueprint_notes
             if wb:
-                text_body += f"\n\n[LIVE WEB SEARCH RESULTS]:\n{wb}"
+                text_body += (
+                    "\n\n[LIVE WEB & URL RESULTS — ALREADY RETRIEVED FOR YOU]:\n"
+                    f"{wb}\n"
+                    "[END OF LIVE RESULTS — Do NOT emit <tool> or web_search calls. Answer directly using these facts.]"
+                )
+            elif web_expected:
+                text_body += (
+                    "\n\n[LIVE WEB SEARCH NOTE: Live results were unavailable this turn. "
+                    "Do NOT emit <tool> or web_search tags—answer clearly from verified knowledge or note what real-time data is unavailable.]"
+                )
             if sr:
                 text_body += (
                     "\n\n[VERIFIED PYTHON CODE SANDBOX RESULTS — Use these exact executed numbers/outputs]:\n"
@@ -919,11 +950,11 @@ def stream_openrouter_deep(
 ):
     """
     Flagship Ultra (GLM 5.3) -> Flagship Pro (Neo 3 Ultra / Particle-1 / OpenRouter Auto).
+    - Strips <think>, <tool>, and <tool_call> tags seamlessly.
+    - Rejects tool-only responses and steps cleanly to the next model.
     - Dead-queue guard fires ONLY if 0 chunks arrive within dead_queue_sec.
-    - Active thinking gets up to 120s on High (never cuts off mid-output).
     """
     effort_std = thinking_label.lower()
-    # GLM 5.3 specifically supports low / high / max (not "medium")
     effort_glm53 = "low" if thinking_label in ("Low", "Medium") else "high"
     max_toks = {"Low": 8192, "Medium": 16384, "High": 24576}.get(thinking_label, 16384)
 
@@ -963,7 +994,8 @@ def stream_openrouter_deep(
         req_start = time.time()
         first_visible_at = None
         last_think_ui = 0.0
-        in_think_tag = False
+        hidden_end_tag = None
+        saw_tool_call = False
         tag_buf = ""
 
         kwargs = {
@@ -1017,22 +1049,38 @@ def stream_openrouter_deep(
 
                 tag_buf += piece
                 while True:
-                    if not in_think_tag:
-                        if "<think>" in tag_buf:
-                            before, after = tag_buf.split("<think>", 1)
+                    if hidden_end_tag is None:
+                        open_tags = [
+                            ("<think>", "</think>"),
+                            ("<tool>", "</tool>"),
+                            ("<tool_call>", "</tool_call>"),
+                        ]
+                        earliest_pos = -1
+                        earliest_pair = None
+                        for o_tag, c_tag in open_tags:
+                            pos = tag_buf.find(o_tag)
+                            if pos != -1 and (earliest_pos == -1 or pos < earliest_pos):
+                                earliest_pos = pos
+                                earliest_pair = (o_tag, c_tag)
+
+                        if earliest_pair is not None:
+                            o_tag, c_tag = earliest_pair
+                            before, after = tag_buf.split(o_tag, 1)
                             if before:
                                 if first_visible_at is None:
                                     first_visible_at = time.time()
                                 yielded_chars += len(before)
                                 yield ("chunk", before)
                             tag_buf = after
-                            in_think_tag = True
+                            hidden_end_tag = c_tag
+                            if o_tag in ("<tool>", "<tool_call>"):
+                                saw_tool_call = True
                         else:
                             hold = 0
-                            for k in range(min(6, len(tag_buf)), 0, -1):
-                                if "<think>".startswith(tag_buf[-k:]):
-                                    hold = k
-                                    break
+                            for o_tag, _ in open_tags:
+                                for k in range(min(len(o_tag) - 1, len(tag_buf)), 0, -1):
+                                    if o_tag.startswith(tag_buf[-k:]) and k > hold:
+                                        hold = k
                             emit = tag_buf[:-hold] if hold else tag_buf
                             tag_buf = tag_buf[-hold:] if hold else ""
                             if emit:
@@ -1048,19 +1096,23 @@ def stream_openrouter_deep(
                             sec_show = int(round(pre_think_sec + (now_loop - req_start)))
                             tier_lbl = "Flagship Ultra" if "glm" in routed_model.lower() else "Flagship Pro"
                             placeholder.markdown(f"🧠 *{tier_lbl} thinking ({thinking_label})... ({sec_show}s)*")
-                        if "</think>" in tag_buf:
-                            _, after = tag_buf.split("</think>", 1)
+                        if hidden_end_tag in tag_buf:
+                            _, after = tag_buf.split(hidden_end_tag, 1)
                             tag_buf = after.lstrip("\n")
-                            in_think_tag = False
+                            hidden_end_tag = None
                         else:
-                            tag_buf = tag_buf[-8:]
+                            tag_buf = tag_buf[-len(hidden_end_tag):]
                             break
 
-            if not in_think_tag and tag_buf:
+            if hidden_end_tag is None and tag_buf:
                 if first_visible_at is None:
                     first_visible_at = time.time()
                 yielded_chars += len(tag_buf)
                 yield ("chunk", tag_buf)
+
+            if saw_tool_call and yielded_chars < 40:
+                errors_log.append(f"{model_name}: emitted raw tool-call tag instead of answer")
+                continue
 
             if yielded_chars > 0:
                 total_think = round(pre_think_sec + ((first_visible_at or time.time()) - req_start), 1)
@@ -1704,6 +1756,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                     blueprint_notes=(blueprint_notes if not cont_flag else ""),
                                     continue_mode=cont_flag,
                                     compact_history=False,
+                                    web_expected=(use_web and not cont_flag),
                                 )
                                 try:
                                     for ev_type, payload in stream_openrouter_deep(
@@ -1737,6 +1790,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                             sandbox_report=sandbox_report,
                                             blueprint_notes=blueprint_notes,
                                             compact_history=True,
+                                            web_expected=use_web,
                                         )
                                         try:
                                             for ev_type, payload in stream_groq_deep(
@@ -1760,7 +1814,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                     else:
                                         groq_failed = True
 
-                                    if (groq_failed or not part_text.strip()) and gemini_client and part_num == 1 and not is_continue_mode:
+                                    if (groq_failed or not strip_leaked_tool_tags(part_text)) and gemini_client and part_num == 1 and not is_continue_mode:
                                         part_text = ""
                                         sources_found.clear()
                                         meta_out["fallback_note"] = "Flagship engines busy; served by Flash (Backup)."
@@ -1800,6 +1854,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                     blueprint_notes=(blueprint_notes if not cont_flag else ""),
                                     continue_mode=cont_flag,
                                     compact_history=True,
+                                    web_expected=(use_web and not cont_flag),
                                 )
                                 try:
                                     for ev_type, payload in stream_groq_deep(
@@ -1886,7 +1941,8 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                 break
                             raise
 
-                        if not part_text.strip():
+                        part_text = strip_leaked_tool_tags(part_text)
+                        if not part_text:
                             break
 
                         # Post-generation Error-Proofing Audit on High + complex tasks for Pro / Flagship
