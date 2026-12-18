@@ -246,6 +246,8 @@ Next Gen AI builds upon AI models, APIs, open-source technologies, and external 
 
 **Built with ambition. Designed for intelligence. Developed by Md Rakibul Islam Rahan.**
 
+---
+
 ##LICENSE
 
 **This project is licensed under MIT License. Check the LICENSE file for more information.
