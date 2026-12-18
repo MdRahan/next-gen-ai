@@ -140,9 +140,8 @@ st.markdown(
 FAST_MODEL = "gemini-3.5-flash-lite"
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-# Flagship Ultra (GLM), Flagship Pro (Neo 3 & Particle-1), and Auto Router
-OR_ULTRA_LATEST = "~z-ai/glm-latest:free"
-OR_ULTRA_GLM53 = "z-ai/glm-5.3:free"
+# Confirmed live OpenRouter models: Flagship Ultra (GLM 5.3) -> Flagship Pro (Neo 3 / Particle-1) -> Auto
+OR_ULTRA_PRIMARY = "z-ai/glm-5.3:free"
 OR_PRO_NEO3 = "nvidia/nemotron-3-ultra-550b-a55b:free"
 OR_PRO_PARTICLE = "particle-ai/particle-1:free"
 OR_FREE_ROUTER = "openrouter/free"
@@ -919,10 +918,9 @@ def stream_openrouter_deep(
     pre_think_sec: float = 0.0,
 ):
     """
-    Flagship Ultra (GLM 5.4 / 5.3) -> Flagship Pro (Neo 3 Ultra / Particle-1) -> Flagship Pro Auto.
+    Flagship Ultra (GLM 5.3) -> Flagship Pro (Neo 3 Ultra / Particle-1 / OpenRouter Auto).
     - Dead-queue guard fires ONLY if 0 chunks arrive within dead_queue_sec.
-    - Active thinking gets up to 120s on High (never kills an actively thinking model at 55s!).
-    - Once visible answer text starts streaming, it is never interrupted by the thinking timer.
+    - Active thinking gets up to 120s on High (never cuts off mid-output).
     """
     effort_std = thinking_label.lower()
     # GLM 5.3 specifically supports low / high / max (not "medium")
@@ -933,10 +931,8 @@ def stream_openrouter_deep(
     active_think_sec = ACTIVE_THINK_BY_LEVEL.get(thinking_label, 65.0)
 
     attempts = [
-        (OR_ULTRA_LATEST, {"effort": effort_std}, f"🧠 Flagship Ultra • {thinking_label}", False),
-        (OR_ULTRA_LATEST, None, f"🧠 Flagship Ultra • {thinking_label}", True),
-        (OR_ULTRA_GLM53, {"effort": effort_glm53}, f"🧠 Flagship Ultra • {thinking_label}", False),
-        (OR_ULTRA_GLM53, None, f"🧠 Flagship Ultra • {thinking_label}", True),
+        (OR_ULTRA_PRIMARY, {"effort": effort_glm53}, f"🧠 Flagship Ultra • {thinking_label}", False),
+        (OR_ULTRA_PRIMARY, None, f"🧠 Flagship Ultra • {thinking_label}", True),
         (OR_PRO_NEO3, {"effort": effort_std}, f"🧠 Flagship Pro • {thinking_label}", False),
         (OR_PRO_NEO3, None, f"🧠 Flagship Pro • {thinking_label}", True),
         (OR_PRO_PARTICLE, {"effort": effort_std}, f"🧠 Flagship Pro • {thinking_label}", False),
@@ -1346,7 +1342,8 @@ def stream_gemini_flash(
 
     if last_err:
         raise last_err
-        def render_attachments(attachments: list[dict]):
+        # --- PART 2 ---
+def render_attachments(attachments: list[dict]):
     for att in attachments:
         if att["kind"] == "image" and "raw_bytes" in att:
             st.image(att["raw_bytes"], caption=att["name"], width=280)
@@ -2112,3 +2109,6 @@ if (
         st.session_state.ls_last_saved_ver = ver
     except Exception:
         pass
+
+
+# --- END OF PART 1 (PASTE PART 2 DIRECTLY BELOW THIS LINE) ---
