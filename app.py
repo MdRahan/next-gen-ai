@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import socket
+import concurrent.futures as _cf
 import threading
 import time
 import urllib.error
@@ -1022,10 +1023,15 @@ def is_safe_public_http_url(url: str) -> bool:
         try:
             addresses = [ipaddress.ip_address(host)]
         except ValueError:
-            addresses = [
-                ipaddress.ip_address(item[4][0])
-                for item in socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80), type=socket.SOCK_STREAM)
-            ]
+            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+            def _resolve():
+                return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            with _cf.ThreadPoolExecutor(max_workers=1) as ex:
+                try:
+                    infos = ex.submit(_resolve).result(timeout=3.0)
+                except (_cf.TimeoutError, socket.gaierror):
+                    return False
+            addresses = [ipaddress.ip_address(item[4][0]) for item in infos]
         return bool(addresses) and all(addr.is_global for addr in addresses)
     except (ValueError, OSError, socket.gaierror):
         return False
