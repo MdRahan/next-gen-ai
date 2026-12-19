@@ -937,6 +937,8 @@ def needs_web_search(user_text: str, attachments: list[dict], web_enabled: bool)
         return False
     if contains_url(text):
         return True
+    if is_weather_request(text):
+        return True
     return bool(_EXPLICIT_SEARCH_TRIGGER.search(text))
 
 
