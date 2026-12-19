@@ -1168,7 +1168,7 @@ def build_dynamic_search_queries(user_text: str) -> list[str]:
             queries.append(compact)
 
     lower = raw.lower()
-    temporal = bool(re.search(r"\b(current|latest|today|now|recent|this week|this month|upcoming|live|status|forecast)\b", lower))
+    temporal = False  # Disabled: Exa's freshness param + relevance filter now handle recency
     if temporal and core:
         official = " ".join(core[:12]) + " official current update"
         if official.lower() not in {q.lower() for q in queries}:
