@@ -682,8 +682,23 @@ def contains_safe_public_url(text: str) -> bool:
 
 
 def is_quota_error(err: Exception) -> bool:
+    # Structured status_code first (OpenAI/Groq SDKs expose .status_code,
+    # google-genai via .response.status_code). Prevents false positives from
+    # arbitrary "429" substrings in tracebacks or URLs.
+    for obj in (err, getattr(err, "response", None)):
+        if obj is None:
+            continue
+        status = getattr(obj, "status_code", None)
+        if status == 429:
+            return True
     msg = str(err).lower()
-    return any(tok in msg for tok in ("429", "resource_exhausted", "quota", "rate_limit", "too many requests"))
+    return any(
+        tok in msg for tok in (
+            "resource_exhausted", "quota exceeded", "quota_exceeded",
+            "rate limit", "rate_limit", "too many requests",
+            "requests_per_day", "requests per day", "daily limit",
+        )
+    )
 
 
 def gemini_cooldown_seconds(err: Exception) -> int:
@@ -1269,6 +1284,7 @@ def extract_weather_location(user_text: str) -> str:
             flags=re.IGNORECASE,
         )[0]
         candidate = re.sub(r"\s+", " ", candidate).strip(" ,.-?!")
+        candidate = re.sub(r"\s+(?:for\s+)?(?:today|tonight|tomorrow|yesterday|\d+\s+(?:hours?|days?)).*$", "", candidate, flags=re.IGNORECASE).strip()
         if candidate.lower() in stop_place_values or candidate.lower() in {"what is the", "what's the", "how is the", "how's the", "what is", "what's", "how is", "how's"} or candidate.lower().startswith(("what is the ", "what's the ", "how is the ", "how's the ")):
             continue
         if len(candidate) >= 2:
@@ -1322,7 +1338,7 @@ def fetch_open_meteo_weather(user_text: str, sources_out: list[dict], diag_out: 
             "longitude": lon,
             "current": "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,rain,showers,snowfall,weather_code,cloud_cover,wind_speed_10m,wind_direction_10m",
             "hourly": "precipitation_probability,temperature_2m",
-            "forecast_days": 1,
+            "forecast_days": (7 if re.search(r"\b(tomorrow|next\s+week|this\s+week|weekend|forecast|in\s+\d+\s+days?|next\s+\d+\s+days?)\b", user_text or "", re.IGNORECASE) else 1),
             "timezone": "auto",
         }
         forecast_url = "https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(params)
@@ -2032,14 +2048,33 @@ def audit_answer_deterministically(answer: str) -> dict:
     }
 
 
+_HARD_DETERMINISTIC_PREFIXES = (
+    "Python code block",
+    "Minimality contradiction",
+)
+
+
 def apply_deterministic_review_gate(review: dict, audit: dict) -> dict:
-    """A deterministic finding cannot be overruled by a model reviewer PASS."""
+    """A deterministic finding cannot be overruled by a model reviewer PASS.
+    Only Python syntax errors and explicit minimality contradictions escalate to REVISE.
+    Softer heuristic findings (partition/proof-gap phrasing) are attached as notes only,
+    preventing spurious REVISE verdicts on unrelated answers."""
     issues = audit.get("issues", []) if isinstance(audit, dict) else []
     if not issues:
         return review
+    hard_issues = [i for i in issues if i.startswith(_HARD_DETERMINISTIC_PREFIXES)]
+    soft_issues = [i for i in issues if i not in hard_issues]
+    if not hard_issues:
+        if soft_issues and isinstance(review, dict):
+            result = dict(review)
+            existing = str(result.get("details", "")).strip()
+            notes = "DETERMINISTIC AUDIT NOTES (advisory, not blocking):\n" + "\n".join(f"- {i}" for i in soft_issues)
+            result["details"] = (existing + "\n\n" + notes if existing else notes)[:3200]
+            return result
+        return review
     result = dict(review or {})
     existing = str(result.get("details", "")).strip()
-    deterministic_details = "DETERMINISTIC AUDIT FINDINGS:\n" + "\n".join(f"- {item}" for item in issues)
+    deterministic_details = "DETERMINISTIC AUDIT FINDINGS:\n" + "\n".join(f"- {i}" for i in hard_issues)
     result["verdict"] = "REVISE"
     result["details"] = (deterministic_details + ("\n\nReviewer notes:\n" + existing if existing else ""))[:3200]
     result.setdefault("providers", [])
@@ -4235,9 +4270,9 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                 if revision_meta.get("badge"):
                                     meta_out["badge"] = revision_meta["badge"]
                                 if revision_meta.get("engine_used"):
-                                    meta_out["engine_used"] = revision_meta["engine_used"]
+                                    pass  # preserve original tier — do not overwrite engine_used
                                 if revision_meta.get("provider_used"):
-                                    meta_out["provider_used"] = revision_meta["provider_used"]
+                                    pass  # preserve original provider — do not overwrite provider_used
                                 if revision_meta.get("reasoning_control"):
                                     meta_out["correction_reasoning_control"] = revision_meta["reasoning_control"]
                                 if isinstance(revision_meta.get("first_token_latency_s"), (int, float)):
