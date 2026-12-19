@@ -1416,6 +1416,43 @@ def fetch_open_meteo_weather(user_text: str, sources_out: list[dict], diag_out: 
         return ""
 
 
+def _fetch_exa_search(query: str, diag_out: list[str], max_results: int = 5, freshness: str = "", news: bool = False) -> list[dict]:
+    exa_key = get_secret_value("EXA_API_KEY")
+    if not exa_key:
+        return []
+    body = {"query": query, "numResults": min(max_results, 10), "type": "auto", "contents": {"text": {"maxCharacters": 1500}}}
+    if freshness:
+        days = {"pd": 1, "pw": 7, "pm": 30, "py": 365}.get(freshness, 0)
+        if days:
+            start = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+            body["startPublishedDate"] = start.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    if news:
+        body["category"] = "news"
+    try:
+        req = urllib.request.Request(
+            "https://api.exa.ai/search",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"x-api-key": exa_key, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=WEB_SEARCH_TIMEOUT_SEC) as resp:
+            data = json.loads(resp.read(500_000).decode("utf-8", errors="replace"))
+        out = []
+        for item in (data.get("results") or [])[:max_results]:
+            u, t = item.get("url", ""), item.get("title", "")
+            if not u or not t:
+                continue
+            snippet = item.get("text") or ""
+            if not snippet:
+                highlights = item.get("highlights") or []
+                snippet = " ".join(highlights) if highlights else (item.get("summary") or "")
+            out.append({"title": t[:250], "url": u, "snippet": snippet[:700], "published": item.get("publishedDate") or ""})
+        return out
+    except Exception as exc:
+        diag_out.append(f"Exa Search: {format_short_err(exc)}")
+        return []
+
+
 def fetch_free_web_fallback(
     user_text: str, sources_out: list[dict], diag_out: list[str], include_weather: bool = True,
     query_override: list[str] | None = None,
@@ -1460,6 +1497,28 @@ def fetch_free_web_fallback(
     ))
 
     for query_index, query in enumerate(queries):
+        # Exa neural/keyword search first (primary engine when EXA_API_KEY is set).
+        freshness_tag = ""
+        if re.search(r"\b(today|tonight|right now|breaking)\b", lower):
+            freshness_tag = "pd"
+        elif re.search(r"\b(latest|this week|weekly)\b", lower):
+            freshness_tag = "pw"
+        elif re.search(r"\b(this month|monthly|recent)\b", lower):
+            freshness_tag = "pm"
+        exa_results = _fetch_exa_search(query, diag_out, max_results=6, freshness=freshness_tag, news=news_intent)
+        for item in exa_results:
+            if item["url"] not in seen_urls:
+                seen_urls.add(item["url"])
+                item["query"] = query
+                item["engine"] = "Exa"
+                collected.append(item)
+            if len(collected) >= WEB_SEARCH_MAX_RESULTS:
+                break
+        if len(collected) >= WEB_SEARCH_MAX_RESULTS:
+            break
+        if exa_results:
+            continue
+
         # News-specific index first, before general web results fill the quota.
         if news_intent:
             news_url = "https://news.google.com/rss/search?" + urllib.parse.urlencode({
@@ -1604,7 +1663,8 @@ def fetch_free_web_fallback(
             diag_out.append("Search relevance was weak; only the two best result snippets were retained, without fetching full pages.")
         if result_lines:
             parts.append("[DYNAMIC WEB SEARCH RESULTS — matched to the user's actual query]\n" + "\n\n".join(result_lines))
-            diag_out.append(f"Fallback web search returned {len(collected)} result(s) from DuckDuckGo/Bing" + ("/Google News." if news_intent else "."))
+            _engines_used = sorted({item.get("engine", "unknown") for item in collected})
+            diag_out.append(f"Web search returned {len(collected)} result(s) from {', '.join(_engines_used)}.")
         elif freshness_window_days is not None:
             diag_out.append("No sufficiently fresh, relevant search results were available; stale dated results were withheld.")
     elif not weather_brief and not urls:
