@@ -919,6 +919,8 @@ def needs_web_search(user_text: str, attachments: list[dict], web_enabled: bool)
     text = (user_text or "").strip()
     if not text or is_simple_greeting_or_identity(text.lower(), attachments):
         return False
+    if contains_url(text):
+        return True
     return bool(_EXPLICIT_SEARCH_TRIGGER.search(text))
 
 
@@ -1405,8 +1407,10 @@ def fetch_free_web_fallback(
     if weather_brief:
         parts.append(weather_brief)
 
-    # Read up to two URLs explicitly supplied by the user.
-    urls = extract_urls(user_text)
+    # Read up to two URLs explicitly supplied by the user, skipping any URL that URL Context
+    # already handled and added to sources_out.
+    already_read = {s.get("url", "") for s in sources_out if isinstance(s, dict)}
+    urls = [u for u in extract_urls(user_text) if u not in already_read]
     for clean_url in urls[:2]:
         try:
             with safe_public_urlopen(clean_url, timeout=WEB_SEARCH_TIMEOUT_SEC) as resp:
@@ -1702,10 +1706,15 @@ def fetch_web_briefing_for_deep(
                             research_agent_handled = True
                             diag_out.append("The research model determined live retrieval was unnecessary.")
                         else:
-                            if "NO_SEARCH_NEEDED" not in text_out.upper():
-                                parts.append("[MODEL-READ WEBPAGE / RESEARCH NOTES — model-directed]:\n" + text_out[:6000])
-                                diag_out.append("The research model processed the supplied public URL.")
-                            research_agent_handled = bool(urls) or native_search
+                            _supplied_hosts = {urllib.parse.urlsplit(u).hostname for u in urls if urllib.parse.urlsplit(u).hostname}
+                            _grounded = bool(seen_urls) or any((h and h in (text_out or "").lower()) for h in _supplied_hosts)
+                            if _grounded:
+                                if "NO_SEARCH_NEEDED" not in text_out.upper():
+                                    parts.append("[MODEL-READ WEBPAGE / RESEARCH NOTES — model-directed]:\n" + text_out[:6000])
+                                diag_out.append("The research model returned URL-grounded notes.")
+                                research_agent_handled = bool(urls) or native_search
+                            else:
+                                diag_out.append("URL Context produced no verifiable grounding for the supplied URL(s); the manual reader will be used.")
                         for line in text_out.splitlines():
                             match = re.match(r"\s*(?:[-*]\s*)?QUERY\s*:\s*(.+?)\s*$", line, flags=re.IGNORECASE)
                             if match:
