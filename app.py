@@ -1723,10 +1723,29 @@ def fetch_web_briefing_for_deep(
             else:
                 model_queries = planned_queries
 
-    # Explicit URLs are read even when the planner has no search queries. A model-declared
-    # NO_SEARCH_NEEDED result suppresses generic search, not the explicit URL-read action.
-    if model_queries or urls or not gemini_ready or planner_failed:
-        query_override = model_queries if model_queries else ([] if gemini_ready and not planner_failed else None)
+    # Fallback search gating: only run the free fallback when the LLM planner actually
+    # requested queries, when the user supplied explicit URLs (URL-read only), or when the
+    # planner is unavailable AND the prompt has an explicit temporal/lookup trigger.
+    planner_unavailable = (not gemini_ready) or planner_failed
+    explicit_trigger = bool(_EXPLICIT_SEARCH_TRIGGER.search(user_text or ""))
+    should_run_fallback = (
+        bool(model_queries)
+        or bool(urls)
+        or (planner_unavailable and explicit_trigger)
+    )
+    if should_run_fallback:
+        if model_queries:
+            query_override = model_queries
+        elif urls:
+            # URL read only — never invent queries from the raw user text.
+            query_override = []
+        else:
+            # Planner unavailable AND prompt has explicit intent; use fallback heuristics.
+            query_override = None
+            diag_out.append(
+                "Live-research planner unavailable; using fallback query heuristics "
+                "because an explicit lookup trigger was present."
+            )
         first_results = []
         fallback = fetch_free_web_fallback(
             user_text, sources_out, diag_out, include_weather=False,
@@ -1738,7 +1757,7 @@ def fetch_web_briefing_for_deep(
             not first_results
             or not any(float(item.get("relevance_score", 0.0)) >= 0.24 for item in first_results)
         )
-        if gemini_ready and weak_results and not urls:
+        if gemini_ready and weak_results and not urls and model_queries:
             refined_queries = refine_live_search_queries(
                 gemini_client, user_text, first_results, using_own_key=using_own_key
             )
@@ -1752,8 +1771,13 @@ def fetch_web_briefing_for_deep(
                     parts.append("[REFINED LIVE WEB SEARCH — second model-directed pass]:\n" + refined)
                     diag_out.append("The research model refined the queries after weak first-pass results.")
     elif not research_agent_handled and not parts:
-        diag_out.append("The research model did not request live lookup for this prompt.")
-
+        if planner_unavailable:
+            diag_out.append(
+                "Live-research planner unavailable; no explicit lookup trigger present, "
+                "so no automatic search was performed."
+            )
+        else:
+            diag_out.append("The research model did not request live lookup for this prompt.")
     return "\n\n".join(part for part in parts if part)[:WEB_EVIDENCE_CHAR_LIMIT]
 
 
