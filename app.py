@@ -2407,6 +2407,7 @@ def regenerate_with_review_feedback(
     gemini_client,
     using_own_key: bool,
     placeholder,
+    original_model: str = "",
 ) -> tuple[str, dict]:
     """Send concrete independent-review findings back to the original Flagship provider for one rewrite."""
     if primary_provider not in ("openrouter", "groq", "gemini"):
@@ -2437,7 +2438,8 @@ def regenerate_with_review_feedback(
     try:
         if primary_provider == "openrouter" and or_client:
             for event_type, payload in stream_openrouter_deep(
-                or_client, revision_messages, thinking_label, placeholder, "", revision_meta
+                or_client, revision_messages, thinking_label, placeholder, "", revision_meta,
+                skip_model=original_model,
             ):
                 if event_type == "chunk":
                     revised_parts.append(payload)
@@ -2938,6 +2940,7 @@ def stream_openrouter_deep(
     meta_out: dict,
     pre_think_sec: float = 0.0,
     agentic_search: bool = False,
+    skip_model: str = "",
 ):
     effort_std = thinking_label.lower()
     effort_nemotron = {"Low": "low", "Medium": "medium", "High": "high"}.get(thinking_label, "medium")
@@ -2951,15 +2954,24 @@ def stream_openrouter_deep(
     active_think_sec = ACTIVE_THINK_BY_LEVEL.get(thinking_label, 65.0)
 
     attempts = [
+        # Priority pass: one attempt per model — maximum diversity early.
         (OR_ULTRA_PRIMARY, {"effort": effort_glm53}, f"🧠 Flagship Ultra • {thinking_label}", False),
-        (OR_ULTRA_PRIMARY, None, f"🧠 Flagship Ultra • {thinking_label}", True),
         (OR_PRO_NEO3, {"effort": effort_nemotron}, f"🧠 Flagship Pro • {thinking_label}", False),
-        (OR_PRO_NEO3, None, f"🧠 Flagship Pro • {thinking_label}", True),
         (OR_PRO_PARTICLE, {"effort": effort_std}, f"🧠 Flagship Pro • {thinking_label}", False),
-        (OR_PRO_PARTICLE, None, f"🧠 Flagship Pro • {thinking_label}", True),
         (OR_FREE_ROUTER, {"effort": effort_std}, f"🧠 Flagship Pro • {thinking_label}", False),
+        # Param-less retries: only reached if all four above failed.
+        (OR_ULTRA_PRIMARY, None, f"🧠 Flagship Ultra • {thinking_label}", True),
+        (OR_PRO_NEO3, None, f"🧠 Flagship Pro • {thinking_label}", True),
+        (OR_PRO_PARTICLE, None, f"🧠 Flagship Pro • {thinking_label}", True),
         (OR_FREE_ROUTER, None, f"🧠 Flagship Pro • {thinking_label}", True),
     ]
+    if skip_model:
+        # Correction pass: skip the model that produced the draft so a genuinely
+        # different-trained model reviews and rewrites. If all attempts would be
+        # filtered out, keep the list intact (best effort).
+        filtered = [a for a in attempts if skip_model.lower() not in a[0].lower()]
+        if filtered:
+            attempts = filtered
 
     or_start_all = time.time()
     errors_log = []
@@ -4329,6 +4341,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                     gemini_client,
                                     using_own_key,
                                     placeholder,
+                                    original_model=meta_out.get("provider_model", ""),
                                 )
                                 if not revised:
                                     break
