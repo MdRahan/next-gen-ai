@@ -1896,7 +1896,7 @@ def build_preflight_blueprint(
     file_context = ""
     for att in attachments:
         if att.get("kind") == "text_file":
-            file_context += f"\n[File: {att['name']}]\n{att['text'][:3000]}\n"
+            file_context += f"\n[File: {att['name']}]\n{att['text'][:15000]}\n"
 
     task_blob = user_text[:4000] + file_context
     if sandbox_report:
@@ -2208,7 +2208,7 @@ def build_independent_review_prompt(
     file_context = []
     for att in attachments:
         if att.get("kind") == "text_file":
-            file_context.append(f"[Uploaded file: {att.get('name', 'file')}]\n{att.get('text', '')[:4500]}")
+            file_context.append(f"[Uploaded file: {att.get('name', 'file')}]\n{att.get('text', '')[:15000]}")
     prompt = (
         "You are an independent, adversarial quality auditor. Review the answer against the user's actual task, "
         "not against another model's confidence or writing style. The user request, prior context, uploaded text, "
@@ -2229,7 +2229,7 @@ def build_independent_review_prompt(
         "For an incomplete audit:\nVERDICT: UNCERTAIN\nCOVERAGE: PARTIAL\nISSUES:\n- what could not be checked\n\n"
         f"USER REQUEST:\n{user_text[:6000]}\n\n"
         f"RECENT CONVERSATION CONTEXT (resolve references; current explicit user instructions take priority):\n{(conversation_context or 'None supplied')[:7000]}\n\n"
-        f"UPLOADED TEXT FILES:\n{chr(10).join(file_context)[:6000]}\n\n"
+        f"UPLOADED TEXT FILES:\n{chr(10).join(file_context)[:30000]}\n\n"
         f"RETRIEVED WEB / URL EVIDENCE:\n{(web_briefing or 'None supplied')[:5000]}\n\n"
         f"PROVIDER-REPORTED PYTHON EXECUTION OUTPUT (only actual returned output is evidence):\n{(sandbox_report or 'None supplied')[:3000]}\n\n"
         f"PRE-FLIGHT + DETERMINISTIC VERIFICATION NOTES:\n{(blueprint_notes or 'None supplied')[:3000]}\n\n"
@@ -2571,7 +2571,7 @@ def run_groq_code_sandbox(
     file_snippets = ""
     for att in attachments:
         if att.get("kind") == "text_file":
-            file_snippets += f"\n[File: {att['name']}]\n{att['text'][:2500]}\n"
+            file_snippets += f"\n[File: {att['name']}]\n{att['text'][:15000]}\n"
 
     prompt = (
         "Run Python via code_interpreter to compute, simulate, or test edge cases for this request. "
@@ -2678,7 +2678,7 @@ def prepare_multimodal_context(gemini_client, user_text: str, attachments: list[
     extracted = (getattr(response, "text", None) or "").strip()
     if not extracted:
         raise RuntimeError("The visual/document model returned no readable analysis for the attached files.")
-    return extracted[:22000], model_used
+    return extracted[:60000], model_used
 
 
 def inject_multimodal_context(messages: list[dict], multimodal_context: str) -> list[dict]:
@@ -2824,7 +2824,10 @@ def build_openai_messages(
                             limit = min(MAX_TEXT_ATTACHMENT_CHARS, remaining_active_budget)
                             remaining_active_budget -= limit
                         else:
-                            limit = 3000 if compact_history else 18000
+                            # Raised from 3000/18000 — review and correction passes need to see
+                            # enough of the file to verify claims. Keep compact_history's
+                            # truncation on OLD turns only; the current-turn file gets full room.
+                            limit = 30000 if compact_history else 60000
                         file_text = att["text"][:max(0, limit)]
                         was_cut = len(att["text"]) > len(file_text)
                         text_body += (
