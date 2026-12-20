@@ -224,8 +224,8 @@ MAX_AUTO_PARTS = 4
 MAX_REVIEW_REVISIONS = 1  # One primary-model correction pass, followed by an independent re-check.
 MAX_REVIEW_VOTES = 2  # A PASS requires agreement from two distinct provider families.
 OR_TOTAL_DEADLINE_SEC = 480.0
-DEAD_QUEUE_BY_LEVEL = {"Low": 20.0, "Medium": 30.0, "High": 45.0}
-ACTIVE_THINK_BY_LEVEL = {"Low": 60.0, "Medium": 150.0, "High": 300.0}
+DEAD_QUEUE_BY_LEVEL = {"Low": 15.0, "Medium": 25.0, "High": 35.0}
+ACTIVE_THINK_BY_LEVEL = {"Low": 60.0, "Medium": 150.0, "High": 250.0}
 
 DAILY_FREE_LIMIT = 30
 COOLDOWN_SECONDS = 3
@@ -3054,10 +3054,22 @@ def stream_openrouter_deep(
                 reason_piece = (
                     getattr(delta, "reasoning", None)
                     or getattr(delta, "reasoning_content", None)
-                    or getattr(delta, "reasoning_details", None)
                 )
+                if not reason_piece:
+                    raw_details = getattr(delta, "reasoning_details", None)
+                    if isinstance(raw_details, str):
+                        reason_piece = raw_details
+                    elif isinstance(raw_details, list):
+                        parts_txt = []
+                        for item in raw_details:
+                            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                                parts_txt.append(item["text"])
+                            elif isinstance(item, str):
+                                parts_txt.append(item)
+                        if parts_txt:
+                            reason_piece = "".join(parts_txt)
                 piece = getattr(delta, "content", None)
-                if reason_piece or piece:
+                if piece or (isinstance(reason_piece, str) and reason_piece):
                     got_any_chunk = True
                 if reason_piece:
                     meta_out["reasoning_stream_observed"] = True
