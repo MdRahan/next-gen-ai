@@ -2994,6 +2994,7 @@ def stream_openrouter_deep(
 
         yielded_chars = 0
         got_any_chunk = False
+        last_meaningful_at = time.time()
         finish_reason = None
         routed_model = model_name
         req_start = time.time()
@@ -3039,8 +3040,11 @@ def stream_openrouter_deep(
                 if getattr(chunk, "model", None):
                     routed_model = chunk.model
 
-                if not got_any_chunk and elapsed_this > dead_queue_sec:
-                    raise TimeoutError(f"Dead queue: 0 chunks in {int(dead_queue_sec)}s")
+                # Rolling inactivity check: if NO meaningful chunk in dead_queue_sec,
+                # the model is stuck in queue (or stalled mid-stream) — kill it.
+                inactivity = now_loop - last_meaningful_at
+                if inactivity > dead_queue_sec:
+                    raise TimeoutError(f"Dead queue: no meaningful chunk for {int(inactivity)}s")
 
                 if first_visible_at is None and elapsed_this > active_think_sec:
                     raise TimeoutError(f"Thinking exceeded {int(active_think_sec)}s limit")
@@ -3072,7 +3076,13 @@ def stream_openrouter_deep(
                         if parts_txt:
                             reason_piece = "".join(parts_txt)
                 piece = getattr(delta, "content", None)
-                if piece or (isinstance(reason_piece, str) and reason_piece):
+                # Only count chunks with MEANINGFUL content as "the model is alive" —
+                # a whitespace-only heartbeat chunk should not reset the dead-queue timer.
+                meaningful = (
+                    (isinstance(piece, str) and len(piece.strip()) >= 10)
+                    or (isinstance(reason_piece, str) and len(reason_piece.strip()) >= 10)
+                )
+                if meaningful:
                     got_any_chunk = True
                 if reason_piece:
                     meta_out["reasoning_stream_observed"] = True
