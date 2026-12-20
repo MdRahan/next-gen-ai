@@ -223,9 +223,9 @@ LOCAL_STORAGE_KEY = "next_gen_ai_chat_v1"
 MAX_AUTO_PARTS = 4
 MAX_REVIEW_REVISIONS = 1  # One primary-model correction pass, followed by an independent re-check.
 MAX_REVIEW_VOTES = 2  # A PASS requires agreement from two distinct provider families.
-OR_TOTAL_DEADLINE_SEC = 210.0
-DEAD_QUEUE_BY_LEVEL = {"Low": 20.0, "Medium": 35.0, "High": 75.0}
-ACTIVE_THINK_BY_LEVEL = {"Low": 35.0, "Medium": 85.0, "High": 150.0}
+OR_TOTAL_DEADLINE_SEC = 720.0
+DEAD_QUEUE_BY_LEVEL = {"Low": 30.0, "Medium": 60.0, "High": 150.0}
+ACTIVE_THINK_BY_LEVEL = {"Low": 60.0, "Medium": 240.0, "High": 480.0}
 
 DAILY_FREE_LIMIT = 30
 COOLDOWN_SECONDS = 3
@@ -2614,7 +2614,12 @@ def run_groq_code_sandbox(
 def process_uploaded_files(uploaded_files: list) -> tuple[list[dict], str | None]:
     attachments = []
     for f in uploaded_files:
-        raw = f.getvalue()
+        try:
+            raw = f.getvalue()
+        except Exception as e:
+            return [], f"Could not read '{getattr(f, 'name', 'file')}': {format_short_err(e)}. Please remove and re-attach it."
+        if not raw:
+            return [], f"'{getattr(f, 'name', 'file')}' appears empty — the upload may not have completed. Remove and re-attach it."
         if len(raw) > MAX_FILE_BYTES:
             return [], f"'{f.name}' is too large (max 8 MB per file)."
         ext = f.name.rsplit(".", 1)[-1].lower() if "." in f.name else ""
