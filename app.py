@@ -228,6 +228,7 @@ DEEP_OPTION = "🧠 Flagship Ultra / Pro (Deep reasoning, complex logic & coding
 MODEL_OPTIONS = [FLASH_OPTION, DEEP_OPTION]
 THINKING_OPTIONS = ["Low", "Medium", "High"]
 LOCAL_STORAGE_KEY = "next_gen_ai_chat_v1"
+MAX_SAVED_CHATS = 20
 
 MAX_AUTO_PARTS = 4
 MAX_REVIEW_REVISIONS = 1  # One primary-model correction pass, followed by an independent re-check.
@@ -449,6 +450,10 @@ if "memory_summary" not in st.session_state:
     st.session_state.memory_summary = ""
 if "summarized_upto" not in st.session_state:
     st.session_state.summarized_upto = 0
+if "chats" not in st.session_state:
+    st.session_state.chats = []
+if "active_chat_id" not in st.session_state:
+    st.session_state.active_chat_id = ""
 if "selected_model_choice" not in st.session_state:
     st.session_state.selected_model_choice = FLASH_OPTION
 if "thinking_level_widget" not in st.session_state:
@@ -574,9 +579,38 @@ def sanitize_chat_messages(raw_messages) -> list[dict] | None:
     return sanitized
 
 
+def _chat_title(chat: dict) -> str:
+    """Derive a display title from the first user message, or 'New chat'."""
+    for m in (chat.get("messages") or []):
+        if isinstance(m, dict) and m.get("role") == "user":
+            text = str(m.get("content", "")).strip()
+            if text:
+                return text[:60]
+    return "New chat"
+
+
 def queue_browser_save():
     if not HAS_LOCAL_STORAGE:
         return
+
+    active_id = st.session_state.get("active_chat_id", "")
+
+    # Guard: if there's no active chat AND no messages, still persist the current
+    # chats list (so deletes are saved), but do NOT create a fresh empty entry.
+    if not active_id and not st.session_state.messages:
+        payload = {
+            "version": 2,
+            "active_chat_id": "",
+            "chats": list(st.session_state.get("chats", []) or []),
+        }
+        st.session_state.ls_save_payload = json.dumps(payload, ensure_ascii=False)
+        st.session_state.ls_save_ver = st.session_state.get("ls_save_ver", 0) + 1
+        return
+
+    if not active_id:
+        active_id = uuid.uuid4().hex[:12]
+        st.session_state.active_chat_id = active_id
+
     slim_msgs = [serialize_chat_message(m) for m in st.session_state.messages[-40:]]
     # Keep within common browser localStorage quotas while retaining the newest turns.
     def _payload_size(items):
@@ -593,16 +627,43 @@ def queue_browser_save():
         0,
         min(len(slim_msgs), int(st.session_state.get("summarized_upto", 0)) - first_saved_index),
     )
-    payload = {
+
+    chats = list(st.session_state.get("chats", []) or [])
+    now = time.time()
+    updated_current = {
+        "id": active_id,
+        "messages": slim_msgs,
         "memory_summary": str(st.session_state.get("memory_summary", ""))[:12000],
         "summarized_upto": saved_summarized_upto,
-        "messages": slim_msgs,
+        "updated_at": now,
+    }
+
+    found = False
+    for i, chat in enumerate(chats):
+        if isinstance(chat, dict) and chat.get("id") == active_id:
+            updated_current["created_at"] = chat.get("created_at", now)
+            chats[i] = updated_current
+            found = True
+            break
+    if not found:
+        updated_current["created_at"] = now
+        chats.append(updated_current)
+
+    if len(chats) > MAX_SAVED_CHATS:
+        chats.sort(key=lambda c: float(c.get("updated_at", 0) or 0) if isinstance(c, dict) else 0.0, reverse=True)
+        chats = chats[:MAX_SAVED_CHATS]
+
+    st.session_state.chats = chats
+    payload = {
+        "version": 2,
+        "active_chat_id": active_id,
+        "chats": chats,
     }
     st.session_state.ls_save_payload = json.dumps(payload, ensure_ascii=False)
     st.session_state.ls_save_ver = st.session_state.get("ls_save_ver", 0) + 1
 
 
-def flush_browser_save():
+def flush_browser_save()
     """Persist the current chat snapshot before a potentially long model request."""
     if not HAS_LOCAL_STORAGE or not st.session_state.get("messages"):
         return
@@ -629,19 +690,59 @@ if HAS_LOCAL_STORAGE and not st.session_state.get("ls_done", False):
         if isinstance(saved_raw, str) and saved_raw.strip():
             try:
                 parsed = json.loads(saved_raw)
-                loaded_raw = parsed.get("messages") if isinstance(parsed, dict) else None
-                loaded_msgs = sanitize_chat_messages(loaded_raw)
-                if loaded_msgs is not None:
-                    st.session_state.messages = loaded_msgs
-                    st.session_state.memory_summary = str(parsed.get("memory_summary", ""))[:12000]
-                    try:
-                        st.session_state.summarized_upto = max(
-                            0, min(len(loaded_msgs), int(parsed.get("summarized_upto", 0)))
-                        )
-                    except (TypeError, ValueError):
-                        st.session_state.summarized_upto = 0
-                    st.session_state.ls_done = True
-                    st.rerun()
+                chats_raw = None
+                active_id = ""
+
+                if isinstance(parsed, dict) and isinstance(parsed.get("chats"), list):
+                    chats_raw = parsed["chats"]
+                    active_id = str(parsed.get("active_chat_id", "") or "")
+                elif isinstance(parsed, dict) and isinstance(parsed.get("messages"), list):
+                    migrated = {
+                        "id": uuid.uuid4().hex[:12],
+                        "messages": parsed.get("messages", []),
+                        "memory_summary": str(parsed.get("memory_summary", ""))[:12000],
+                        "summarized_upto": parsed.get("summarized_upto", 0),
+                        "created_at": time.time(),
+                        "updated_at": time.time(),
+                    }
+                    chats_raw = [migrated]
+                    active_id = migrated["id"]
+
+                if chats_raw is not None:
+                    sanitized_chats = []
+                    for c in chats_raw[:MAX_SAVED_CHATS]:
+                        if not isinstance(c, dict):
+                            continue
+                        msgs = sanitize_chat_messages(c.get("messages"))
+                        if msgs is None:
+                            continue
+                        sanitized_chats.append({
+                            "id": str(c.get("id") or uuid.uuid4().hex[:12]),
+                            "messages": msgs,
+                            "memory_summary": str(c.get("memory_summary", ""))[:12000],
+                            "summarized_upto": int(c.get("summarized_upto", 0) or 0),
+                            "created_at": float(c.get("created_at", time.time()) or time.time()),
+                            "updated_at": float(c.get("updated_at", time.time()) or time.time()),
+                        })
+
+                    if sanitized_chats:
+                        st.session_state.chats = sanitized_chats
+                        if not any(c["id"] == active_id for c in sanitized_chats):
+                            active_id = sanitized_chats[0]["id"]
+                        st.session_state.active_chat_id = active_id
+                        active_chat = next(c for c in sanitized_chats if c["id"] == active_id)
+                        st.session_state.messages = active_chat["messages"]
+                        st.session_state.memory_summary = active_chat.get("memory_summary", "")
+                        try:
+                            st.session_state.summarized_upto = max(
+                                0, min(len(active_chat["messages"]), int(active_chat.get("summarized_upto", 0)))
+                            )
+                        except (TypeError, ValueError):
+                            st.session_state.summarized_upto = 0
+                        st.session_state.ls_done = True
+                        st.rerun()
+
+                st.session_state.ls_done = True
             except Exception:
                 st.session_state.ls_done = True
         elif st.session_state.ls_polls >= 2:
@@ -5219,6 +5320,9 @@ with st.sidebar:
         st.info("Python execution is enabled, but no compatible execution route is configured. Check the app's server-side API configuration and installed dependencies.")
 
     if st.button("🗑️ New Chat", use_container_width=True):
+        if st.session_state.messages and st.session_state.get("active_chat_id"):
+            queue_browser_save()
+        st.session_state.active_chat_id = uuid.uuid4().hex[:12]
         st.session_state.messages = []
         st.session_state.memory_summary = ""
         st.session_state.summarized_upto = 0
@@ -5227,11 +5331,52 @@ with st.sidebar:
         st.session_state.pop("pending_prompt", None)
         st.session_state.pop("retry_last", None)
         st.session_state.pop("continue_last", None)
-        queue_browser_save()
+        # New Chat: skip queue_browser_save — the current chat was already saved
+        # at the top of this button (see 6a); the fresh active_chat_id shouldn't
+        # create a phantom empty chat entry.
         st.rerun()
 
     st.divider()
     
+    if st.session_state.get("chats"):
+        _sorted_chats = sorted(
+            [c for c in st.session_state.chats if isinstance(c, dict)],
+            key=lambda c: float(c.get("updated_at", 0) or 0),
+            reverse=True,
+        )
+        with st.expander(f"📂 Chat History ({len(_sorted_chats)})", expanded=False):
+            for _chat in _sorted_chats:
+                _cid = _chat.get("id", "")
+                _title = _chat_title(_chat)[:50]
+                _is_active = (_cid == st.session_state.get("active_chat_id", ""))
+                _ccols = st.columns([0.85, 0.15])
+                with _ccols[0]:
+                    _label = f"{'▶ ' if _is_active else ''}{_title or 'New chat'}"
+                    if st.button(_label, key=f"chat_switch_{_cid}", use_container_width=True, disabled=_is_active):
+                        if st.session_state.messages and st.session_state.get("active_chat_id"):
+                            queue_browser_save()
+                        st.session_state.active_chat_id = _cid
+                        _rehydrated = sanitize_chat_messages(_chat.get("messages", []))
+                        st.session_state.messages = _rehydrated if _rehydrated is not None else []
+                        st.session_state.memory_summary = _chat.get("memory_summary", "")
+                        try:
+                            st.session_state.summarized_upto = max(
+                                0, min(len(st.session_state.messages), int(_chat.get("summarized_upto", 0) or 0))
+                            )
+                        except (TypeError, ValueError):
+                            st.session_state.summarized_upto = 0
+                        st.rerun()
+                with _ccols[1]:
+                    if st.button("🗑️", key=f"chat_delete_{_cid}", use_container_width=True, help="Delete this chat"):
+                        st.session_state.chats = [c for c in st.session_state.chats if c.get("id") != _cid]
+                        if _cid == st.session_state.get("active_chat_id"):
+                            st.session_state.active_chat_id = ""
+                            st.session_state.messages = []
+                            st.session_state.memory_summary = ""
+                            st.session_state.summarized_upto = 0
+                        queue_browser_save()
+                        st.rerun()
+
     with st.expander("💾 Save / Resume Chat (Local Only)"):
         st.caption("Chats auto-save in your browser. You can also export/import a backup file.")
         if st.session_state.messages:
@@ -5270,6 +5415,16 @@ with st.sidebar:
 
                     loaded_msgs = sanitize_chat_messages(loaded_raw)
                     if loaded_msgs is not None:
+                        _import_id = uuid.uuid4().hex[:12]
+                        st.session_state.chats.append({
+                            "id": _import_id,
+                            "messages": loaded_msgs,
+                            "memory_summary": loaded_mem,
+                            "summarized_upto": max(0, min(len(loaded_msgs), loaded_summary_cursor)),
+                            "created_at": time.time(),
+                            "updated_at": time.time(),
+                        })
+                        st.session_state.active_chat_id = _import_id
                         st.session_state.messages = loaded_msgs
                         st.session_state.memory_summary = loaded_mem
                         st.session_state.summarized_upto = max(0, min(len(loaded_msgs), loaded_summary_cursor))
