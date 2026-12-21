@@ -4001,10 +4001,37 @@ def render_attachments(attachments: list[dict]):
     for att in attachments:
         if att["kind"] == "image" and "raw_bytes" in att:
             st.image(att["raw_bytes"], caption=att["name"], width=280)
+            st.download_button(f"⬇️ Download {att['name']}", data=att["raw_bytes"], file_name=att["name"], mime=att.get("mime_type", "image/png"), key=f"dl_att_{att['name']}")
         else:
             st.caption(f"📎 Attached: **{att['name']}**")
 
 
+import re as _re
+import base64 as _b64
+
+_IMG_MD_RE = _re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
+
+def render_downloadable_markdown_images(content: str):
+    st.markdown(content)
+    for alt, url in _IMG_MD_RE.findall(content or ""):
+        url = url.strip()
+        label = alt or "image"
+        try:
+            if url.startswith("data:image/"):
+                header, b64 = url.split(",", 1)
+                ext = header.split("/")[1].split(";")[0]
+                img_bytes = _b64.b64decode(b64)
+                st.download_button(
+                    f"⬇️ Download {label}",
+                    data=img_bytes,
+                    file_name=f"{label}.{ext}",
+                    mime=header.split(";")[0].split(":")[1],
+                    key=f"dl_img_{abs(hash(url))}",
+                )
+            elif url.startswith(("http://", "https://")):
+                st.markdown(f"[⬇️ Download {label}]({url})")
+        except Exception:
+            pass
 def render_sources(sources: list[dict]):
     safe_sources = []
     for source in (sources or []):
@@ -4166,7 +4193,7 @@ for idx, msg in enumerate(st.session_state.messages):
             st.caption(f"📎 Previously attached: **{', '.join(msg['attachment_names'])}**")
         if msg.get("generated_image_bytes"):
             st.image(msg["generated_image_bytes"], caption=f"🎨 {msg.get('generated_image_prompt', 'Generated image')[:120]}")
-        st.markdown(msg["content"])
+        render_downloadable_markdown_images(msg["content"])
         if msg["role"] == "assistant":
             if msg.get("code_runs"):
                 render_code_runs(msg["code_runs"])
@@ -4213,7 +4240,7 @@ with st.expander("🌐 Open a webpage directly", expanded=False):
 chat_val = st.chat_input(
     "Ask anything, paste a URL, or attach images / PDFs / files...",
     accept_file="multiple",
-    file_type=ALLOWED_UPLOAD_TYPES,
+    file_type=None,
 )
 
 is_retry_mode = False
