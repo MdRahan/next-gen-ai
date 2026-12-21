@@ -4192,7 +4192,18 @@ for idx, msg in enumerate(st.session_state.messages):
         elif msg.get("attachment_names"):
             st.caption(f"📎 Previously attached: **{', '.join(msg['attachment_names'])}**")
         if msg.get("generated_image_bytes"):
-            st.image(msg["generated_image_bytes"], caption=f"🎨 {msg.get('generated_image_prompt', 'Generated image')[:120]}")
+            _gen_prompt_text = str(msg.get("generated_image_prompt", "Generated image"))[:120]
+            _gen_bytes = msg["generated_image_bytes"]
+            st.image(_gen_bytes, caption=f"🎨 {_gen_prompt_text}")
+            _gen_name = re.sub(r"[^A-Za-z0-9_-]+", "_", _gen_prompt_text[:50]).strip("_") or "generated"
+            _gen_key = f"dl_gen_{idx}_{hashlib.md5(_gen_bytes).hexdigest()[:8]}"
+            st.download_button(
+                label="⬇️ Download image",
+                data=_gen_bytes,
+                file_name=f"{_gen_name}.jpg",
+                mime="image/jpeg",
+                key=_gen_key,
+            )
         render_downloadable_markdown_images(msg["content"])
         if msg["role"] == "assistant":
             if msg.get("code_runs"):
