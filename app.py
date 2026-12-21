@@ -5142,7 +5142,7 @@ with st.sidebar:
     )
 
     st.toggle(
-        "🎨 Next Gen AI Image Generation (Cloudflare FLUX)",
+        "🎨 Next Gen AI Image Generation (5 Images/day)",
         key="image_gen_widget",
         help="Generates images using Cloudflare's free-tier FLUX-1-Schnell model. Limited to 5 images/day per visitor to protect the shared daily free neuron quota.",
     )
