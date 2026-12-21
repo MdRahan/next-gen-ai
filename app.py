@@ -536,6 +536,18 @@ def serialize_chat_message(message: dict) -> dict:
             for item in code_runs[:40]
             if isinstance(item, dict) and item.get("type") in ("code", "output") and isinstance(item.get("text", ""), str)
         ]
+    # Persist generated images as compact base64 so they survive refresh.
+    # Capped at 600 KB raw (~800 KB base64) per image to protect localStorage.
+    gen_bytes = message.get("generated_image_bytes")
+    if isinstance(gen_bytes, (bytes, bytearray)) and 0 < len(gen_bytes) <= 600_000:
+        try:
+            entry["generated_image_b64"] = base64.b64encode(bytes(gen_bytes)).decode("ascii")
+        except Exception:
+            pass
+    elif isinstance(message.get("generated_image_b64"), str) and message["generated_image_b64"]:
+        entry["generated_image_b64"] = message["generated_image_b64"][:900_000]
+    if isinstance(message.get("generated_image_prompt"), str):
+        entry["generated_image_prompt"] = message["generated_image_prompt"][:200]
     return entry
 
 
@@ -551,7 +563,14 @@ def sanitize_chat_messages(raw_messages) -> list[dict] | None:
             or not isinstance(message.get("content"), str)
         ):
             return None
-        sanitized.append(serialize_chat_message(message))
+        entry = serialize_chat_message(message)
+        b64 = entry.pop("generated_image_b64", None)
+        if isinstance(b64, str) and b64:
+            try:
+                entry["generated_image_bytes"] = base64.b64decode(b64)
+            except Exception:
+                pass
+        sanitized.append(entry)
     return sanitized
 
 
@@ -4203,6 +4222,11 @@ for idx, msg in enumerate(st.session_state.messages):
                 file_name=f"{_gen_name}.jpg",
                 mime="image/jpeg",
                 key=_gen_key,
+            )
+        elif msg.get("generated_image_prompt"):
+            st.caption(
+                f"🎨 *Previously generated image — bytes not stored.* "
+                f"Prompt: `{str(msg['generated_image_prompt'])[:140]}`"
             )
         render_downloadable_markdown_images(msg["content"])
         if msg["role"] == "assistant":
