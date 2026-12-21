@@ -663,7 +663,7 @@ def queue_browser_save():
     st.session_state.ls_save_ver = st.session_state.get("ls_save_ver", 0) + 1
 
 
-def flush_browser_save()
+def flush_browser_save():
     """Persist the current chat snapshot before a potentially long model request."""
     if not HAS_LOCAL_STORAGE or not st.session_state.get("messages"):
         return
