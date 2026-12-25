@@ -1878,10 +1878,11 @@ def fetch_free_web_fallback(
     user_text: str, sources_out: list[dict], diag_out: list[str], include_weather: bool = True,
     query_override: list[str] | None = None,
     results_out: list[dict] | None = None,
+    deadline_sec: float = 20.0,
 ) -> str:
     """No-key general web fallback: safe URL reading, structured weather, DuckDuckGo and RSS search."""
     parts = []
-    _web_deadline = time.time() + 35.0
+    _web_deadline = time.time() + deadline_sec
 
     # Structured weather is much more reliable than hoping a generic search snippet contains live conditions.
     weather_brief = fetch_open_meteo_weather(user_text, sources_out, diag_out) if include_weather else ""
@@ -2440,7 +2441,8 @@ def fetch_web_briefing_for_deep(
                 refined_results = []
                 refined = fetch_free_web_fallback(
                     user_text, sources_out, diag_out, include_weather=False,
-                    query_override=refined_queries, results_out=refined_results
+                    query_override=refined_queries, results_out=refined_results,
+                    deadline_sec=12.0,
                 )
                 if refined:
                     parts.append("[REFINED LIVE WEB SEARCH — second model-directed pass]:\n" + refined)
@@ -3849,7 +3851,7 @@ def stream_groq_deep(
 ):
     effort = thinking_label.lower()
     base_max_toks = {"Low": 4096, "Medium": 6144, "High": 8192}.get(thinking_label, 6144)
-    fast_max_toks = {"Low": 2048, "Medium": 3072, "High": 4096}.get(thinking_label, 3072)
+    fast_max_toks = {"Low": 4096, "Medium": 6144, "High": 8192}.get(thinking_label, 4096)
 
     if prefer_fast:
         attempts = [
@@ -4691,7 +4693,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                     else:
                                         placeholder.markdown("⚡ *Generating Flagship response...*")
                                 else:
-                                    placeholder.markdown(f"{accumulated_reply}\n\n⚡ *Continuing full response...*")
+                                    placeholder.markdown(f"{accumulated_reply}⚡ *Continuing full response...*")
 
                                 or_msgs = build_openai_messages(
                                     working_msgs,
@@ -4717,7 +4719,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                             part_text = ""
                                         elif ev_type == "chunk":
                                             part_text += payload
-                                            prefix = (accumulated_reply + "\n\n") if (accumulated_reply and part_num > 1) else ""
+                                            prefix = (accumulated_reply) if (accumulated_reply and part_num > 1) else ""
                                             placeholder.markdown(prefix + part_text + " ▌")
                                 except Exception as or_err:
                                     or_diag = format_short_err(or_err)
@@ -4818,7 +4820,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                         "🧠 *High reasoning requested — waiting for provider output...*" if thinking_choice == "High" else "⚡ *Generating Flagship response...*"
                                     )
                                 else:
-                                    placeholder.markdown(f"{accumulated_reply}\n\n⚡ *Continuing full response...*")
+                                    placeholder.markdown(f"{accumulated_reply}⚡ *Continuing full response...*")
 
                                 groq_msgs = build_openai_messages(
                                     working_msgs,
@@ -4845,7 +4847,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                             part_text = ""
                                         elif ev_type == "chunk":
                                             part_text += payload
-                                            prefix = (accumulated_reply + "\n\n") if (accumulated_reply and part_num > 1) else ""
+                                            prefix = (accumulated_reply) if (accumulated_reply and part_num > 1) else ""
                                             placeholder.markdown(prefix + part_text + " ▌")
                                 except Exception as grq_err:
                                     if gemini_is_ready(gemini_client, using_own_key) and part_num == 1 and not is_continue_mode:
@@ -4891,7 +4893,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                         else:
                                             placeholder.markdown("⚡ *Flash generating response...*")
                                     else:
-                                        placeholder.markdown(f"{accumulated_reply}\n\n⚡ *Continuing full response...*")
+                                        placeholder.markdown(f"{accumulated_reply}⚡ *Continuing full response...*")
 
                                     contents = build_gemini_contents(working_msgs, continue_mode=cont_flag, web_briefing=(web_briefing if not cont_flag else ""))
                                     vision_badge = f"⚡ Flash Vision • {thinking_choice}" if (is_deep_choice and turn_has_binary) else ""
@@ -4912,7 +4914,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                                 part_text = ""
                                             elif ev_type == "chunk":
                                                 part_text += payload
-                                                prefix = (accumulated_reply + "\n\n") if (accumulated_reply and part_num > 1) else ""
+                                                prefix = (accumulated_reply) if (accumulated_reply and part_num > 1) else ""
                                                 placeholder.markdown(prefix + part_text + " ▌")
                                         used_flash_gemini = True
                                     except Exception as gem_err:
@@ -4924,8 +4926,11 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                     part_text = ""
                                     fb_web = ""
                                     if use_web and not cont_flag:
-                                        placeholder.markdown("🌐 *Flash Backup searching web...*")
-                                        fb_web = fetch_free_web_fallback(user_text, sources_found, web_diags)
+                                        if web_briefing:
+                                            fb_web = web_briefing
+                                        else:
+                                            placeholder.markdown("🌐 *Flash Backup searching web...*")
+                                            fb_web = fetch_free_web_fallback(user_text, sources_found, web_diags, deadline_sec=15.0)
                                     else:
                                         placeholder.markdown("⚡ *Flash Backup generating response...*")
 
@@ -4958,7 +4963,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                                     part_text = ""
                                                 elif ev_type == "chunk":
                                                     part_text += payload
-                                                    prefix = (accumulated_reply + "\n\n") if (accumulated_reply and part_num > 1) else ""
+                                                    prefix = (accumulated_reply) if (accumulated_reply and part_num > 1) else ""
                                                     placeholder.markdown(prefix + part_text + " ▌")
                                             groq_ok = bool(strip_leaked_tool_tags(part_text))
                                         except Exception as g_fb_err:
@@ -4978,7 +4983,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                                 part_text = ""
                                             elif ev_type == "chunk":
                                                 part_text += payload
-                                                prefix = (accumulated_reply + "\n\n") if (accumulated_reply and part_num > 1) else ""
+                                                prefix = (accumulated_reply) if (accumulated_reply and part_num > 1) else ""
                                                 placeholder.markdown(prefix + part_text + " ▌")
                                         first_latency = meta_out.get("first_token_latency_s")
                                         latency_label = f" • first text {first_latency}s" if isinstance(first_latency, (int, float)) else ""
@@ -5019,7 +5024,8 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                     meta_out["badge"] = f"{meta_out['badge']} • QA-reviewed"
 
                         if accumulated_reply:
-                            accumulated_reply = f"{accumulated_reply.rstrip()}\n\n{part_text.lstrip()}"
+                            # Seamless continuation: never insert a blank line mid-sentence or mid-URL.
+                            accumulated_reply = accumulated_reply.rstrip("\r\n") + part_text
                         else:
                             accumulated_reply = part_text
 
