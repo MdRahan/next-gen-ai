@@ -249,7 +249,7 @@ MAX_BROWSER_CHAT_CHARS = 2200000
 MAX_REQ_BYTES = 14 * 1024 * 1024
 WEB_SEARCH_MAX_QUERIES = 3
 WEB_SEARCH_MAX_RESULTS = 10
-WEB_SEARCH_TIMEOUT_SEC = 9.0
+WEB_SEARCH_TIMEOUT_SEC = 6.0
 WEB_EVIDENCE_CHAR_LIMIT = 9000
 
 IDENTITY_RULE = """
@@ -1012,7 +1012,7 @@ def _cf_model_blocked(model: str) -> bool:
     return time.time() < float(blocked.get(model, 0.0))
 
 
-def cloudflare_chat_complete(messages: list[dict], model: str = CF_TEXT_MODEL, max_tokens: int = 1800, temperature: float = 0.2) -> str:
+def cloudflare_chat_complete(messages: list[dict], model: str = CF_TEXT_MODEL, max_tokens: int = 1800, temperature: float = 0.2, timeout: float = 60.0) -> str:
     account_id, token = cloudflare_credentials()
     if not account_id or not token or not cloudflare_is_ready() or _cf_model_blocked(model):
         raise RuntimeError("Cloudflare unavailable")
@@ -1025,7 +1025,7 @@ def cloudflare_chat_complete(messages: list[dict], model: str = CF_TEXT_MODEL, m
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=60.0) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read(500_000).decode("utf-8", errors="replace"))
         cloudflare_track_call()
         result = data.get("result") or {}
@@ -1660,7 +1660,7 @@ def _fetch_duckduckgo_search(query: str, diag_out: list[str], max_results: int =
 def _fetch_search_result_excerpt(url: str, diag_out: list[str], max_chars: int = 1800) -> str:
     """Fetch a short text excerpt from a public search result, with SSRF and size guards."""
     try:
-        with safe_public_urlopen(url, timeout=7.0) as resp:
+        with safe_public_urlopen(url, timeout=5.0) as resp:
             content_type = (resp.headers.get("Content-Type", "") or "").lower()
             if content_type and not any(token in content_type for token in ("text/html", "text/plain", "application/xhtml")):
                 return ""
@@ -1881,6 +1881,7 @@ def fetch_free_web_fallback(
 ) -> str:
     """No-key general web fallback: safe URL reading, structured weather, DuckDuckGo and RSS search."""
     parts = []
+    _web_deadline = time.time() + 35.0
 
     # Structured weather is much more reliable than hoping a generic search snippet contains live conditions.
     weather_brief = fetch_open_meteo_weather(user_text, sources_out, diag_out) if include_weather else ""
@@ -1918,6 +1919,9 @@ def fetch_free_web_fallback(
     ))
 
     for query_index, query in enumerate(queries):
+        if time.time() > _web_deadline:
+            diag_out.append("Web retrieval time budget reached; using results collected so far.")
+            break
         # Exa neural/keyword search first (primary engine when EXA_API_KEY is set).
         freshness_tag = ""
         if re.search(r"\b(today|tonight|right now|breaking)\b", lower):
@@ -2077,6 +2081,8 @@ def fetch_free_web_fallback(
             _safe_add_source(sources_out, title, url)
         if not weak_fallback:
             for item in collected[:2]:
+                if time.time() > _web_deadline:
+                    break
                 excerpt = _fetch_search_result_excerpt(item.get("url", ""), diag_out)
                 if excerpt:
                     result_lines.append(f"Fetched page excerpt — {item.get('title', 'Source')}:\n{excerpt}")
@@ -2211,11 +2217,16 @@ def _parse_live_search_planner_output(output: str):
 
 
 def plan_live_search_queries_with_fallback(gemini_client, groq_client, or_client, user_text: str, using_own_key: bool = False, conversation_context: str = ""):
-    """LLM-only search decision. Groq -> Cloudflare -> Gemini -> OpenRouter to preserve Gemini quota."""
+    """LLM-only search decision. Groq -> Cloudflare -> Gemini -> OpenRouter.
+    Fast-fail with strict per-provider timeouts so trivial prompts don't stall."""
     prompt = _build_live_search_planner_prompt(user_text, conversation_context=conversation_context)
+    _planner_deadline = time.time() + 20.0
+
+    def _out_of_time():
+        return time.time() >= _planner_deadline
 
     # 1) Groq (preserves Gemini quota)
-    if groq_client:
+    if groq_client and not _out_of_time():
         try:
             res = groq_client.chat.completions.create(
                 model=GROQ_FLAGSHIP_BACKUP,
@@ -2225,6 +2236,8 @@ def plan_live_search_queries_with_fallback(gemini_client, groq_client, or_client
                 ],
                 max_completion_tokens=450,
                 stream=False,
+                timeout=8.0,
+                reasoning_effort="low",
             )
             choices = getattr(res, "choices", None) or []
             raw = getattr(getattr(choices[0], "message", None), "content", "") if choices else ""
@@ -2235,12 +2248,12 @@ def plan_live_search_queries_with_fallback(gemini_client, groq_client, or_client
             pass
 
     # 2) Cloudflare
-    if cloudflare_is_ready() and not _cf_model_blocked(CF_TEXT_MODEL):
+    if cloudflare_is_ready() and not _cf_model_blocked(CF_TEXT_MODEL) and not _out_of_time():
         try:
             raw = cloudflare_chat_complete(
                 [{"role": "system", "content": "Return only valid JSON."},
                  {"role": "user", "content": prompt}],
-                model=CF_TEXT_MODEL, max_tokens=500, temperature=0.1
+                model=CF_TEXT_MODEL, max_tokens=500, temperature=0.1, timeout=8.0,
             )
             parsed = _parse_live_search_planner_output(raw or "")
             if parsed is not None:
@@ -2249,7 +2262,7 @@ def plan_live_search_queries_with_fallback(gemini_client, groq_client, or_client
             pass
 
     # 3) Gemini
-    if gemini_client and gemini_is_ready(gemini_client, using_own_key):
+    if gemini_client and gemini_is_ready(gemini_client, using_own_key) and not _out_of_time():
         try:
             response, _model = gemini_generate_with_fallback(
                 gemini_client, prompt,
@@ -2267,7 +2280,7 @@ def plan_live_search_queries_with_fallback(gemini_client, groq_client, or_client
             pass
 
     # 4) OpenRouter
-    if or_client:
+    if or_client and not _out_of_time():
         try:
             res = or_client.chat.completions.create(
                 model=OR_PRO_PARTICLE,
@@ -2277,6 +2290,7 @@ def plan_live_search_queries_with_fallback(gemini_client, groq_client, or_client
                 ],
                 max_completion_tokens=450,
                 stream=False,
+                timeout=8.0,
             )
             choices = getattr(res, "choices", None) or []
             raw = getattr(getattr(choices[0], "message", None), "content", "") if choices else ""
