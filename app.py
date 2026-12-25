@@ -2303,6 +2303,22 @@ def plan_live_search_queries_with_fallback(gemini_client, groq_client, or_client
     return None
 
 
+def _call_planner_with_timeout(gemini_client, groq_client, or_client, user_text, using_own_key=False, conversation_context="", timeout_sec=5.0):
+    """Hard wall-clock cap around the full planner chain so no provider hang can stall the turn."""
+    try:
+        with _cf.ThreadPoolExecutor(max_workers=1) as _ex:
+            _fut = _ex.submit(
+                plan_live_search_queries_with_fallback,
+                gemini_client, groq_client, or_client, user_text,
+                using_own_key, conversation_context
+            )
+            return _fut.result(timeout=timeout_sec)
+    except _cf.TimeoutError:
+        return None
+    except Exception:
+        return None
+
+
 def fetch_web_briefing_for_deep(
     gemini_client, user_text: str, sources_out: list[dict], diag_out: list[str], using_own_key: bool = False,
     groq_client=None, or_client=None, conversation_context: str = "",
@@ -2396,9 +2412,11 @@ def fetch_web_briefing_for_deep(
                 diag_out.append("URL Context / native search attempt failed; trying the free model-directed query planner.")
 
         if not research_agent_handled:
-            planned_queries = plan_live_search_queries_with_fallback(
-                gemini_client, groq_client, or_client, user_text, using_own_key=using_own_key,
+            planned_queries = _call_planner_with_timeout(
+                gemini_client, groq_client, or_client, user_text,
+                using_own_key=using_own_key,
                 conversation_context=conversation_context,
+                timeout_sec=5.0,
             )
             if planned_queries is None:
                 planner_failed = True
@@ -2406,9 +2424,11 @@ def fetch_web_briefing_for_deep(
                 model_queries = planned_queries
 
     if not gemini_ready and not research_agent_handled and not planner_failed:
-        planned_queries = plan_live_search_queries_with_fallback(
-            gemini_client, groq_client, or_client, user_text, using_own_key=using_own_key,
+        planned_queries = _call_planner_with_timeout(
+            gemini_client, groq_client, or_client, user_text,
+            using_own_key=using_own_key,
             conversation_context=conversation_context,
+            timeout_sec=5.0,
         )
         if planned_queries is None:
             planner_failed = True
@@ -4522,7 +4542,17 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                     turn_has_binary = current_turn_has_binary_media(attachments)
                     complex_flag = is_complex_task(user_text, attachments)
 
-                    gemini_client = genai.Client(api_key=gemini_key) if gemini_key else None
+                    gemini_client = (
+                        genai.Client(
+                            api_key=gemini_key,
+                            http_options=types.HttpOptions(
+                                timeout=15000,
+                                retry_options=types.HttpRetryOptions(attempts=1),
+                            ),
+                        )
+                        if gemini_key
+                        else None
+                    )
                     or_client = (
                         OpenAI(
                             base_url=OPENROUTER_BASE_URL,
