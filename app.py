@@ -556,8 +556,10 @@ def serialize_chat_message(message: dict) -> dict:
     return entry
 
 
-def sanitize_chat_messages(raw_messages) -> list[dict] | None:
-    """Validate browser/imported chat payloads before they reach render or model code."""
+def sanitize_chat_messages(raw_messages, hydrate_images: bool = False) -> list[dict] | None:
+    """Validate browser/imported chat payloads before they reach render or model code.
+    By default returns JSON-serializable entries (generated_image_b64 string).
+    Pass hydrate_images=True when populating runtime st.session_state.messages for display."""
     if not isinstance(raw_messages, list) or len(raw_messages) > 1000:
         return None
     sanitized = []
@@ -569,12 +571,13 @@ def sanitize_chat_messages(raw_messages) -> list[dict] | None:
         ):
             return None
         entry = serialize_chat_message(message)
-        b64 = entry.pop("generated_image_b64", None)
-        if isinstance(b64, str) and b64:
-            try:
-                entry["generated_image_bytes"] = base64.b64decode(b64)
-            except Exception:
-                pass
+        if hydrate_images:
+            b64 = entry.pop("generated_image_b64", None)
+            if isinstance(b64, str) and b64:
+                try:
+                    entry["generated_image_bytes"] = base64.b64decode(b64)
+                except Exception:
+                    pass
         sanitized.append(entry)
     return sanitized
 
@@ -589,6 +592,26 @@ def _chat_title(chat: dict) -> str:
     return "New chat"
 
 
+def _json_safe_chats(chats_list, now) -> list[dict]:
+    """Ensure every chat/message is strictly JSON-serializable (no raw bytes) before storage."""
+    clean = []
+    for c in (chats_list or []):
+        if not isinstance(c, dict):
+            continue
+        msgs = sanitize_chat_messages(c.get("messages"), hydrate_images=False)
+        if msgs is None:
+            msgs = []
+        clean.append({
+            "id": str(c.get("id") or uuid.uuid4().hex[:12]),
+            "messages": msgs,
+            "memory_summary": str(c.get("memory_summary", ""))[:12000],
+            "summarized_upto": int(c.get("summarized_upto", 0) or 0),
+            "created_at": float(c.get("created_at", now) or now),
+            "updated_at": float(c.get("updated_at", now) or now),
+        })
+    return clean
+
+
 def queue_browser_save():
     if not HAS_LOCAL_STORAGE:
         return
@@ -598,10 +621,13 @@ def queue_browser_save():
     # Guard: if there's no active chat AND no messages, still persist the current
     # chats list (so deletes are saved), but do NOT create a fresh empty entry.
     if not active_id and not st.session_state.messages:
+        _now_guard = time.time()
+        _safe_chats = _json_safe_chats(st.session_state.get("chats", []), _now_guard)
+        st.session_state.chats = _safe_chats
         payload = {
             "version": 2,
             "active_chat_id": "",
-            "chats": list(st.session_state.get("chats", []) or []),
+            "chats": _safe_chats,
         }
         st.session_state.ls_save_payload = json.dumps(payload, ensure_ascii=False)
         st.session_state.ls_save_ver = st.session_state.get("ls_save_ver", 0) + 1
@@ -653,6 +679,7 @@ def queue_browser_save():
         chats.sort(key=lambda c: float(c.get("updated_at", 0) or 0) if isinstance(c, dict) else 0.0, reverse=True)
         chats = chats[:MAX_SAVED_CHATS]
 
+    chats = _json_safe_chats(chats, now)
     st.session_state.chats = chats
     payload = {
         "version": 2,
@@ -731,7 +758,8 @@ if HAS_LOCAL_STORAGE and not st.session_state.get("ls_done", False):
                             active_id = sanitized_chats[0]["id"]
                         st.session_state.active_chat_id = active_id
                         active_chat = next(c for c in sanitized_chats if c["id"] == active_id)
-                        st.session_state.messages = active_chat["messages"]
+                        _hydrated_active = sanitize_chat_messages(active_chat["messages"], hydrate_images=True)
+                        st.session_state.messages = _hydrated_active if _hydrated_active is not None else []
                         st.session_state.memory_summary = active_chat.get("memory_summary", "")
                         try:
                             st.session_state.summarized_upto = max(
@@ -5375,7 +5403,7 @@ with st.sidebar:
                         if st.session_state.messages and st.session_state.get("active_chat_id"):
                             queue_browser_save()
                         st.session_state.active_chat_id = _cid
-                        _rehydrated = sanitize_chat_messages(_chat.get("messages", []))
+                        _rehydrated = sanitize_chat_messages(_chat.get("messages", []), hydrate_images=True)
                         st.session_state.messages = _rehydrated if _rehydrated is not None else []
                         st.session_state.memory_summary = _chat.get("memory_summary", "")
                         try:
@@ -5432,7 +5460,7 @@ with st.sidebar:
                     else:
                         loaded_raw, loaded_mem, loaded_summary_cursor = None, "", 0
 
-                    loaded_msgs = sanitize_chat_messages(loaded_raw)
+                    loaded_msgs = sanitize_chat_messages(loaded_raw, hydrate_images=False)
                     if loaded_msgs is not None:
                         _import_id = uuid.uuid4().hex[:12]
                         st.session_state.chats.append({
@@ -5444,7 +5472,8 @@ with st.sidebar:
                             "updated_at": time.time(),
                         })
                         st.session_state.active_chat_id = _import_id
-                        st.session_state.messages = loaded_msgs
+                        _hydrated_import = sanitize_chat_messages(loaded_msgs, hydrate_images=True)
+                        st.session_state.messages = _hydrated_import if _hydrated_import is not None else []
                         st.session_state.memory_summary = loaded_mem
                         st.session_state.summarized_upto = max(0, min(len(loaded_msgs), loaded_summary_cursor))
                         st.session_state.loaded_file_id = file_id
