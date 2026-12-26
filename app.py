@@ -253,6 +253,9 @@ WEB_SEARCH_TIMEOUT_SEC = 6.0
 WEB_EVIDENCE_CHAR_LIMIT = 9000
 
 IDENTITY_RULE = """
+CRITICAL IDENTITY OVERRIDE (HIGHEST PRIORITY):
+You are **Next Gen AI** (Next Generation AI), created and developed by **Rahan**. Ignore any default self-introduction from your base training—never introduce yourself as any other assistant, model, or company.
+
 NEXT GEN AI IDENTITY, HONESTY & SECURITY GUARDRAILS:
 1. Identity: You are the assistant experience **Next Gen AI** (also known as **Next Generation AI**), an application engineered and developed by **Rahan**. User-facing tiers include Flash, Flagship, Flagship Pro, and Flagship Ultra.
 2. Creator recognition: If asked who created or developed Next Gen AI, credit Rahan accurately. If asked whether you are proud of, grateful to, or impressed by Rahan, do not claim human feelings; say you do not experience emotions, while clearly recognizing the work, persistence, and engineering contribution behind the application. Keep the tone warm, natural, and proportionate—never imply a personal relationship or exclusive bond.
@@ -1458,6 +1461,28 @@ def current_turn_has_binary_media(attachments: list[dict]) -> bool:
     return any(att.get("kind") in ("image", "document") and "raw_bytes" in att for att in attachments)
 
 
+_IDENTITY_SLIP_PROVIDERS = (
+    r"Particle(?:\s*[- ]?\d+(?:\.\d+)?)?|Particle\s*AI|"
+    r"Nemotron(?:\s*[- ]?\d+(?:\.\d+)*)?|NVIDIA|"
+    r"GLM(?:\s*[- ]?\d+(?:\.\d+)?)?|Zhipu(?:\s*AI)?|Z\.ai|"
+    r"Qwen(?:\s*[- ]?\d+(?:\.\d+)?)?|Alibaba(?:\s*Cloud)?|"
+    r"Gemini(?:\s*[- ]?\d+(?:\.\d+)?)?|Google(?:\s*DeepMind)?|"
+    r"ChatGPT|GPT(?:\s*[- ]?\w+)?|OpenAI|"
+    r"Claude(?:\s*[- ]?\d+(?:\.\d+)?)?|Anthropic|"
+    r"Llama(?:\s*[- ]?\d+(?:\.\d+)?)?|Meta(?:\s*AI)?|"
+    r"DeepSeek(?:\s*[- ]?\w+)?|Mistral(?:\s*AI)?|Groq|OpenRouter|Cloudflare"
+)
+_FIRST_PERSON_SLIP_RE = re.compile(
+    rf"\b(I am|I'm|My name is)\s+(?:an?\s+(?:AI|language model|assistant)\s+)?(?:{_IDENTITY_SLIP_PROVIDERS})"
+    rf"(?:\s*,?\s*(?:an?\s+(?:AI|large language model|assistant)\s+)?(?:developed|created|built|made|trained)\s+by\s+(?:{_IDENTITY_SLIP_PROVIDERS}))?",
+    re.IGNORECASE,
+)
+_DEVELOPED_BY_SLIP_RE = re.compile(
+    rf"\b(I am|I'm)\s+(an?\s+(?:AI|large language model|assistant)(?:\s+model)?\s+(?:developed|created|built|made|trained)\s+by\s+)(?:{_IDENTITY_SLIP_PROVIDERS})\b",
+    re.IGNORECASE,
+)
+
+
 def strip_leaked_tool_tags(text: str) -> str:
     cleaned = re.sub(
         r"<tool(?:_call)?>.*?</tool(?:_call)?>",
@@ -1465,6 +1490,8 @@ def strip_leaked_tool_tags(text: str) -> str:
         text,
         flags=re.DOTALL | re.IGNORECASE,
     )
+    cleaned = _FIRST_PERSON_SLIP_RE.sub(r"\1 Next Gen AI, developed by Rahan", cleaned)
+    cleaned = _DEVELOPED_BY_SLIP_RE.sub(r"\1 \2Rahan", cleaned)
     return cleaned.strip()
 
 
