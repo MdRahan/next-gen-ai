@@ -292,9 +292,14 @@ OFFICE_MIME_TYPES = {
     "ods": "application/vnd.oasis.opendocument.spreadsheet",
 }
 ALLOWED_UPLOAD_TYPES = sorted(list(IMAGE_EXTS | {"pdf"} | TEXT_EXTS | set(OFFICE_MIME_TYPES)))
+_BARE_DOMAIN_TLDS = (
+    "com|org|net|edu|gov|io|ai|app|dev|co|uk|bd|ca|au|de|fr|jp|sg|eu|"
+    "xyz|gg|tv|news|tech|wiki|blog|cloud|site|online|store|biz"
+)
+_CODE_SPAN_SPLIT_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`)")
 URL_REGEX = re.compile(
     r"(?<![\w@])(?:https?://|www\.)[^\s<>\[\]{}\"']+|"
-    r"(?<![\w@])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?::\d{1,5})?(?:/[^\s<>\[\]{}\"']*)?",
+    rf"(?<![\w@./])(?:[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?\.)+(?:{_BARE_DOMAIN_TLDS})(?::\d{{1,5}})?(?:/[^\s<>\[\]{{}}\"']*)?(?![\w(]|\.[a-z0-9])",
     re.IGNORECASE,
 )
 
@@ -641,10 +646,12 @@ def queue_browser_save():
     # Keep within common browser localStorage quotas while retaining the newest turns.
     def _payload_size(items):
         return len(json.dumps(items, ensure_ascii=False).encode("utf-8"))
+    shortened_marker = "\n[Older saved message shortened to fit browser storage.]"
     while len(slim_msgs) > 1 and _payload_size(slim_msgs) > MAX_BROWSER_CHAT_CHARS:
         oldest = slim_msgs.pop(0)
-        if len(oldest.get("content", "")) > 12000:
-            oldest["content"] = oldest["content"][:12000] + "\n[Older saved message shortened to fit browser storage.]"
+        old_content = oldest.get("content", "")
+        if len(old_content) > 12000 and not old_content.endswith(shortened_marker):
+            oldest["content"] = old_content[:11900] + shortened_marker
             slim_msgs.insert(0, oldest)
             if _payload_size(slim_msgs) <= MAX_BROWSER_CHAT_CHARS:
                 break
@@ -680,13 +687,58 @@ def queue_browser_save():
         chats = chats[:MAX_SAVED_CHATS]
 
     chats = _json_safe_chats(chats, now)
-    st.session_state.chats = chats
+    max_total_bytes = 3_600_000
     payload = {
         "version": 2,
         "active_chat_id": active_id,
         "chats": chats,
     }
-    st.session_state.ls_save_payload = json.dumps(payload, ensure_ascii=False)
+    serialized = json.dumps(payload, ensure_ascii=False)
+
+    # Enforce a total budget under browsers' ~5 MB localStorage cap so saves never fail silently.
+    if len(serialized.encode("utf-8")) > max_total_bytes:
+        # 1) Strip heavy base64 images from older inactive chats first (keeps text & prompts).
+        inactive_oldest = sorted(
+            [c for c in chats if c.get("id") != active_id],
+            key=lambda c: float(c.get("updated_at", 0) or 0),
+        )
+        for chat in inactive_oldest:
+            if len(serialized.encode("utf-8")) <= max_total_bytes:
+                break
+            changed = False
+            for m in chat.get("messages", []):
+                if isinstance(m, dict) and "generated_image_b64" in m:
+                    m.pop("generated_image_b64", None)
+                    changed = True
+            if changed:
+                serialized = json.dumps(payload, ensure_ascii=False)
+
+        # 2) If still over budget, evict the oldest inactive chats one by one.
+        while len(serialized.encode("utf-8")) > max_total_bytes and len(chats) > 1:
+            oldest_inactive = min(
+                (c for c in chats if c.get("id") != active_id),
+                key=lambda c: float(c.get("updated_at", 0) or 0),
+                default=None,
+            )
+            if oldest_inactive is None:
+                break
+            chats.remove(oldest_inactive)
+            payload["chats"] = chats
+            serialized = json.dumps(payload, ensure_ascii=False)
+
+        # 3) If the active chat alone exceeds budget, drop its oldest stored image bytes.
+        if len(serialized.encode("utf-8")) > max_total_bytes:
+            active_entry = next((c for c in chats if c.get("id") == active_id), None)
+            if active_entry:
+                for m in active_entry.get("messages", []):
+                    if len(serialized.encode("utf-8")) <= max_total_bytes:
+                        break
+                    if isinstance(m, dict) and "generated_image_b64" in m:
+                        m.pop("generated_image_b64", None)
+                        serialized = json.dumps(payload, ensure_ascii=False)
+
+    st.session_state.chats = chats
+    st.session_state.ls_save_payload = serialized
     st.session_state.ls_save_ver = st.session_state.get("ls_save_ver", 0) + 1
 
 
@@ -812,20 +864,24 @@ def on_model_change():
 # 5. SHARED MEMORY, WEB, SANDBOX & VERIFICATION HELPERS
 # ==========================================
 def extract_urls(text: str) -> list[str]:
-    """Extract and normalize explicit URLs, including bare domains pasted into chat."""
+    """Extract and normalize explicit URLs, including bare domains pasted into chat (ignoring code spans)."""
     found = []
-    for match in URL_REGEX.findall(text or ""):
-        raw = str(match).strip().rstrip(".,;:!?)]}\"'")
-        if not raw:
+    parts = _CODE_SPAN_SPLIT_RE.split(text or "")
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
             continue
-        url = raw if re.match(r"^https?://", raw, re.IGNORECASE) else "https://" + raw
-        try:
-            parsed = urllib.parse.urlsplit(url)
-            if parsed.scheme.lower() in ("http", "https") and parsed.hostname and not parsed.username and not parsed.password:
-                if url not in found:
-                    found.append(url)
-        except ValueError:
-            continue
+        for match in URL_REGEX.findall(part):
+            raw = str(match).strip().rstrip(".,;:!?)]}\"'")
+            if not raw:
+                continue
+            url = raw if re.match(r"^https?://", raw, re.IGNORECASE) else "https://" + raw
+            try:
+                parsed = urllib.parse.urlsplit(url)
+                if parsed.scheme.lower() in ("http", "https") and parsed.hostname and not parsed.username and not parsed.password:
+                    if url not in found:
+                        found.append(url)
+            except ValueError:
+                continue
     return found[:5]
 
 
@@ -835,7 +891,11 @@ def normalize_urls_in_text(text: str) -> str:
         suffix = match.group(0)[len(raw):]
         normalized = raw if re.match(r"^https?://", raw, re.IGNORECASE) else "https://" + raw
         return normalized + suffix
-    return URL_REGEX.sub(_replace, text or "")
+    parts = _CODE_SPAN_SPLIT_RE.split(text or "")
+    return "".join(
+        part if idx % 2 == 1 else URL_REGEX.sub(_replace, part)
+        for idx, part in enumerate(parts)
+    )
 
 
 def contains_url(text: str) -> bool:
@@ -935,8 +995,13 @@ def record_gemini_model_error(model: str, err: Exception, using_own_key: bool = 
     if using_own_key or not is_quota_error(err):
         return
     cooldowns = dict(st.session_state.get("gemini_model_cooldowns", {}) or {})
-    cooldowns[model] = time.time() + gemini_cooldown_seconds(err)
+    until = time.time() + gemini_cooldown_seconds(err)
+    cooldowns[model] = until
     st.session_state.gemini_model_cooldowns = cooldowns
+    st.session_state.gemini_cooldown_until = max(
+        float(st.session_state.get("gemini_cooldown_until", 0.0)),
+        until,
+    )
 
 
 def gemini_is_ready(gemini_client, using_own_key: bool = False) -> bool:
@@ -996,8 +1061,19 @@ def cloudflare_track_call() -> None:
 
 def record_cloudflare_error(model: str, err: Exception) -> None:
     msg = str(err).lower()
-    status = getattr(err, "status_code", None) or getattr(getattr(err, "response", None), "status_code", None)
-    if status in (403, 5035) or "5035" in msg or "paid" in msg and "plan" in msg:
+    if isinstance(err, urllib.error.HTTPError):
+        try:
+            body_text = err.read(4096).decode("utf-8", errors="replace").lower()
+            if body_text:
+                msg = f"{msg} {body_text}"
+        except Exception:
+            pass
+    status = (
+        getattr(err, "status_code", None)
+        or getattr(err, "code", None)
+        or getattr(getattr(err, "response", None), "status_code", None)
+    )
+    if status in (403, 5035) or "5035" in msg or ("paid" in msg and "plan" in msg):
         blocked = dict(st.session_state.get("cf_paid_blocked", {}) or {})
         blocked[model] = time.time() + 86400.0
         st.session_state.cf_paid_blocked = blocked
@@ -1084,8 +1160,8 @@ def cloudflare_vision_extract(user_text: str, attachments: list[dict]) -> str:
                 if isinstance(msg.get("content"), str):
                     return msg["content"].strip()
         return ""
-    except Exception:
-        record_cloudflare_error(CF_VISION_MODEL, Exception("vision failure"))
+    except Exception as exc:
+        record_cloudflare_error(CF_VISION_MODEL, exc)
         return ""
 
 
@@ -1134,8 +1210,12 @@ def generate_image_cloudflare(prompt: str, steps: int = 4) -> tuple[bytes, dict]
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=90.0) as resp:
-        data = json.loads(resp.read(1_500_000).decode("utf-8", errors="replace"))
+    try:
+        with urllib.request.urlopen(req, timeout=90.0) as resp:
+            data = json.loads(resp.read(1_500_000).decode("utf-8", errors="replace"))
+    except Exception as exc:
+        record_cloudflare_error(CF_IMAGE_MODEL, exc)
+        raise
     cloudflare_track_call()
     result = data.get("result") or {}
     b64_img = result.get("image") if isinstance(result, dict) else None
@@ -1460,13 +1540,18 @@ def is_safe_public_http_url(url: str) -> bool:
             addresses = [ipaddress.ip_address(host)]
         except ValueError:
             port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+            dns_box = {}
             def _resolve():
-                return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-            with _cf.ThreadPoolExecutor(max_workers=1) as ex:
                 try:
-                    infos = ex.submit(_resolve).result(timeout=3.0)
-                except (_cf.TimeoutError, socket.gaierror):
-                    return False
+                    dns_box["infos"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+                except OSError:
+                    pass
+            dns_thread = threading.Thread(target=_resolve, daemon=True)
+            dns_thread.start()
+            dns_thread.join(timeout=3.0)
+            infos = dns_box.get("infos")
+            if not infos:
+                return False
             addresses = [ipaddress.ip_address(item[4][0]) for item in infos]
         return bool(addresses) and all(addr.is_global for addr in addresses)
     except (ValueError, OSError, socket.gaierror):
@@ -1754,14 +1839,21 @@ def fetch_open_meteo_weather(user_text: str, sources_out: list[dict], diag_out: 
         if not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)):
             diag_out.append("Weather data: geocoding did not return usable coordinates.")
             return ""
+        want_multi_day = bool(re.search(
+            r"\b(tomorrow|next\s+week|this\s+week|weekend|forecast|in\s+\d+\s+days?|next\s+\d+\s+days?)\b",
+            user_text or "",
+            re.IGNORECASE,
+        ))
         params = {
             "latitude": lat,
             "longitude": lon,
             "current": "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,rain,showers,snowfall,weather_code,cloud_cover,wind_speed_10m,wind_direction_10m",
             "hourly": "precipitation_probability,temperature_2m",
-            "forecast_days": (7 if re.search(r"\b(tomorrow|next\s+week|this\s+week|weekend|forecast|in\s+\d+\s+days?|next\s+\d+\s+days?)\b", user_text or "", re.IGNORECASE) else 1),
+            "forecast_days": 7 if want_multi_day else 1,
             "timezone": "auto",
         }
+        if want_multi_day:
+            params["daily"] = "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum"
         forecast_url = "https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(params)
         with safe_public_urlopen(forecast_url, timeout=WEB_SEARCH_TIMEOUT_SEC) as resp:
             forecast = json.loads(resp.read(220000).decode("utf-8", errors="replace"))
@@ -1825,6 +1917,28 @@ def fetch_open_meteo_weather(user_text: str, sources_out: list[dict], diag_out: 
             next_probs = [p for p in probs[idx:idx + 4] if isinstance(p, (int, float))]
             if next_probs:
                 weather_lines.append(f"Maximum precipitation probability over the next few hourly slots: {max(next_probs)}%")
+
+        daily = forecast.get("daily") or {}
+        daily_units = forecast.get("daily_units") or {}
+        d_times = daily.get("time") or []
+        if want_multi_day and d_times:
+            d_codes = daily.get("weather_code") or []
+            d_tmax = daily.get("temperature_2m_max") or []
+            d_tmin = daily.get("temperature_2m_min") or []
+            d_pprob = daily.get("precipitation_probability_max") or []
+            d_psum = daily.get("precipitation_sum") or []
+            t_unit = daily_units.get("temperature_2m_max", "°C")
+            p_unit = daily_units.get("precipitation_sum", "mm")
+            weather_lines.append("Multi-day forecast:")
+            for i, day_str in enumerate(d_times[:7]):
+                cond = _weather_code_label(d_codes[i]) if i < len(d_codes) else "conditions unavailable"
+                tmin = d_tmin[i] if i < len(d_tmin) and d_tmin[i] is not None else "?"
+                tmax = d_tmax[i] if i < len(d_tmax) and d_tmax[i] is not None else "?"
+                pprob = f"{d_pprob[i]}%" if i < len(d_pprob) and d_pprob[i] is not None else "n/a"
+                psum = f"{d_psum[i]}{p_unit}" if i < len(d_psum) and d_psum[i] is not None else "n/a"
+                weather_lines.append(
+                    f"  - {day_str}: {cond}, {tmin}–{tmax}{t_unit}, max rain chance {pprob}, precip {psum}"
+                )
         source_title = f"Open-Meteo current weather: {place_name}"
         _safe_add_source(sources_out, source_title, forecast_url)
         _safe_add_source(sources_out, f"Open-Meteo geocoding: {location}", geo_url)
@@ -2304,19 +2418,38 @@ def plan_live_search_queries_with_fallback(gemini_client, groq_client, or_client
 
 
 def _call_planner_with_timeout(gemini_client, groq_client, or_client, user_text, using_own_key=False, conversation_context="", timeout_sec=5.0):
-    """Hard wall-clock cap around the full planner chain so no provider hang can stall the turn."""
-    try:
-        with _cf.ThreadPoolExecutor(max_workers=1) as _ex:
-            _fut = _ex.submit(
-                plan_live_search_queries_with_fallback,
+    """Hard wall-clock cap around the full planner chain without blocking on hung providers."""
+    box = {"result": None}
+
+    def _run():
+        try:
+            box["result"] = plan_live_search_queries_with_fallback(
                 gemini_client, groq_client, or_client, user_text,
                 using_own_key, conversation_context
             )
-            return _fut.result(timeout=timeout_sec)
-    except _cf.TimeoutError:
-        return None
+        except Exception:
+            box["result"] = None
+
+    worker = threading.Thread(target=_run, daemon=True)
+    try:
+        from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+        ctx = get_script_run_ctx()
+        if ctx is not None:
+            add_script_run_ctx(worker, ctx)
     except Exception:
+        try:
+            from streamlit.runtime.scriptrunner_utils.script_run_context import add_script_run_ctx, get_script_run_ctx
+            ctx = get_script_run_ctx()
+            if ctx is not None:
+                add_script_run_ctx(worker, ctx)
+        except Exception:
+            pass
+
+    worker.start()
+    worker.join(timeout=timeout_sec)
+    if worker.is_alive():
         return None
+    return box["result"]
 
 
 def fetch_web_briefing_for_deep(
@@ -2439,12 +2572,21 @@ def fetch_web_briefing_for_deep(
     # requested queries, when the user supplied explicit URLs (URL-read only), or when every
     # planner LLM failed AND the prompt has an explicit temporal/lookup trigger.
     planner_unavailable = planner_failed
-    should_run_fallback = bool(model_queries) or bool(urls)
+    raw_user_prompt = (user_text or "").split("\n\n[ATTACHED IMAGE/DOCUMENT PERCEPTION", 1)[0]
+    explicit_trigger = bool(_EXPLICIT_SEARCH_TRIGGER.search(raw_user_prompt) or is_weather_request(raw_user_prompt))
+    fallback_via_trigger = bool(planner_unavailable and explicit_trigger)
+    should_run_fallback = bool(model_queries) or bool(urls) or fallback_via_trigger
     if should_run_fallback:
-        query_override = model_queries if model_queries else []
+        if model_queries:
+            query_override = model_queries
+        elif fallback_via_trigger:
+            query_override = build_dynamic_search_queries(raw_user_prompt)
+            diag_out.append("Live-research planner unavailable; running fallback search based on explicit lookup trigger.")
+        else:
+            query_override = []
         first_results = []
         fallback = fetch_free_web_fallback(
-            user_text, sources_out, diag_out, include_weather=bool(model_queries),
+            user_text, sources_out, diag_out, include_weather=(bool(model_queries) or fallback_via_trigger),
             query_override=query_override, results_out=first_results
         )
         if fallback:
@@ -3032,9 +3174,10 @@ def regenerate_with_review_feedback(
     using_own_key: bool,
     placeholder,
     original_model: str = "",
+    cf_client=None,
 ) -> tuple[str, dict]:
     """Send concrete independent-review findings back to the original Flagship provider for one rewrite."""
-    if primary_provider not in ("openrouter", "groq", "gemini"):
+    if primary_provider not in ("openrouter", "groq", "gemini", "cloudflare"):
         return "", {}
     repair_request = (
         "A separate QA reviewer examined your previous draft and found the following possible material issues. "
@@ -3054,7 +3197,8 @@ def regenerate_with_review_feedback(
         web_briefing=web_briefing,
         sandbox_report=sandbox_report,
         blueprint_notes=blueprint_notes,
-        compact_history=True,
+        compact_history=(primary_provider != "openrouter"),
+        revision_mode=True,
     )
     revision_meta = {"badge": "", "brand_tier": "", "truncated": False, "engine_used": ""}
     revised_parts = []
@@ -3065,7 +3209,18 @@ def regenerate_with_review_feedback(
                 or_client, revision_messages, thinking_label, placeholder, "", revision_meta,
                 skip_model=original_model,
             ):
-                if event_type == "chunk":
+                if event_type == "reset":
+                    revised_parts = []
+                elif event_type == "chunk":
+                    revised_parts.append(payload)
+                    placeholder.markdown("".join(revised_parts) + " ▌")
+        elif primary_provider == "cloudflare" and cf_client and cloudflare_is_ready():
+            for event_type, payload in stream_cloudflare_deep(
+                cf_client, revision_messages, thinking_label, placeholder, revision_meta
+            ):
+                if event_type == "reset":
+                    revised_parts = []
+                elif event_type == "chunk":
                     revised_parts.append(payload)
                     placeholder.markdown("".join(revised_parts) + " ▌")
         elif primary_provider == "groq" and groq_client:
@@ -3260,7 +3415,14 @@ def process_uploaded_files(uploaded_files: list) -> tuple[list[dict], str | None
         elif ext in OFFICE_MIME_TYPES:
             attachments.append({"kind": "document", "name": f.name, "mime_type": OFFICE_MIME_TYPES[ext], "raw_bytes": raw})
         else:
-            attachments.append({"kind": "text_file", "name": f.name, "text": raw.decode("utf-8", errors="replace")[:MAX_TEXT_ATTACHMENT_CHARS]})
+            if b"\x00" in raw[:8192]:
+                return [], f"'{f.name}' is an unsupported binary file. Supported uploads: images, PDFs, Office documents, and plain-text/code files."
+            decoded = raw.decode("utf-8", errors="replace")
+            sample = decoded[:8192]
+            bad_chars = sample.count("\ufffd") + sum(1 for ch in sample if ord(ch) < 32 and ch not in "\t\n\r")
+            if sample and (bad_chars / len(sample)) > 0.05:
+                return [], f"'{f.name}' does not appear to be a supported plain-text, document, or image file."
+            attachments.append({"kind": "text_file", "name": f.name, "text": decoded[:MAX_TEXT_ATTACHMENT_CHARS]})
     return attachments, None
 
 
@@ -3428,6 +3590,7 @@ def build_openai_messages(
     blueprint_notes: str = "",
     continue_mode: bool = False,
     compact_history: bool = False,
+    revision_mode: bool = False,
 ) -> list[dict]:
     start_idx = min(st.session_state.summarized_upto, max(0, len(messages) - RECENT_KEEP_TURNS))
     recent = messages[start_idx:]
@@ -3442,7 +3605,7 @@ def build_openai_messages(
 
         if role == "user":
             if msg.get("attachments"):
-                active_user_turn = (idx == len(recent) - 1)
+                active_user_turn = (idx == len(recent) - 1) or (revision_mode and not compact_history and idx == len(recent) - 3)
                 remaining_active_budget = MAX_ACTIVE_TEXT_CONTEXT_CHARS
                 for att in msg["attachments"]:
                     if att["kind"] == "text_file":
@@ -3471,7 +3634,8 @@ def build_openai_messages(
 
         if compact_history:
             max_hist = 2500 if (continue_mode and idx == len(recent) - 1) else 800
-            if idx < len(recent) - (1 if continue_mode else 2) and len(text_body) > max_hist:
+            keep_untrimmed = 1 if continue_mode else (3 if revision_mode else 2)
+            if idx < len(recent) - keep_untrimmed and len(text_body) > max_hist:
                 text_body = text_body[:max_hist] + "\n...(trimmed)"
             elif continue_mode and idx == len(recent) - 1 and len(text_body) > max_hist:
                 text_body = "...(earlier part omitted)\n" + text_body[-max_hist:]
@@ -3479,7 +3643,8 @@ def build_openai_messages(
         if not continue_mode and idx == len(recent) - 1 and role == "user":
             wb = web_briefing[:1500] if compact_history else web_briefing
             sr = sandbox_report[:1400] if compact_history else sandbox_report
-            bp = blueprint_notes[:1000] if compact_history else blueprint_notes
+            bp_limit = 4500 if revision_mode else 1000
+            bp = blueprint_notes[:bp_limit] if compact_history else blueprint_notes
             if wb:
                 text_body += (
                     "\n\n[LIVE WEB & URL RESULTS — ALREADY RETRIEVED FOR YOU]:\n"
@@ -3706,11 +3871,12 @@ def stream_openrouter_deep(
                 # Only count chunks with MEANINGFUL content as "the model is alive" —
                 # a whitespace-only heartbeat chunk should not reset the dead-queue timer.
                 meaningful = (
-                    (isinstance(piece, str) and len(piece.strip()) >= 10)
-                    or (isinstance(reason_piece, str) and len(reason_piece.strip()) >= 10)
+                    (isinstance(piece, str) and bool(piece.strip()))
+                    or (isinstance(reason_piece, str) and bool(reason_piece.strip()))
                 )
                 if meaningful:
                     got_any_chunk = True
+                    last_meaningful_at = now_loop
                 if reason_piece:
                     meta_out["reasoning_stream_observed"] = True
 
@@ -4067,13 +4233,14 @@ def stream_gemini_flash(
     models = [FAST_MODEL, FAST_FALLBACK_MODEL] if using_own_key else gemini_model_order()
     errors = []
     any_attempted = False
+    base_sources_len = len(sources_out)
     for model_idx, model in enumerate(models):
         tool_variants = [(primary_tools, 0.25)]
         if has_url and use_web:
             tool_variants.append((fallback_tools, 0.25))
         for attempt_idx, (active_tools, wait_sec) in enumerate(tool_variants):
             if any_attempted:
-                sources_out.clear()
+                del sources_out[base_sources_len:]
                 yield ("reset", "")
             any_attempted = True
             config_kwargs = {
@@ -4088,7 +4255,7 @@ def stream_gemini_flash(
             req_start = time.time()
             first_token_at = None
             stream = None
-            seen_urls = set()
+            seen_urls = {s.get("url", "") for s in sources_out if isinstance(s, dict) and s.get("url")}
             try:
                 stream = gemini_client.models.generate_content_stream(
                     model=model,
@@ -4171,11 +4338,18 @@ def stream_gemini_flash(
     raise RuntimeError("Flash and Flash-Lite backup were unavailable: " + " | ".join(errors[-4:]))
 
 # --- PART 2 ---
-def render_attachments(attachments: list[dict]):
-    for att in attachments:
+def render_attachments(attachments: list[dict], key_prefix: str = "att"):
+    for att_idx, att in enumerate(attachments):
         if att["kind"] == "image" and "raw_bytes" in att:
             st.image(att["raw_bytes"], caption=att["name"], width=280)
-            st.download_button(f"⬇️ Download {att['name']}", data=att["raw_bytes"], file_name=att["name"], mime=att.get("mime_type", "image/png"), key=f"dl_att_{att['name']}")
+            name_hash = hashlib.md5(str(att["name"]).encode("utf-8", errors="ignore")).hexdigest()[:8]
+            st.download_button(
+                f"⬇️ Download {att['name']}",
+                data=att["raw_bytes"],
+                file_name=att["name"],
+                mime=att.get("mime_type", "image/png"),
+                key=f"dl_att_{key_prefix}_{att_idx}_{name_hash}",
+            )
         else:
             st.caption(f"📎 Attached: **{att['name']}**")
 
@@ -4205,10 +4379,10 @@ def normalize_latex_for_streamlit(text: str) -> str:
     return "".join(out)
 
 
-def render_downloadable_markdown_images(content: str):
+def render_downloadable_markdown_images(content: str, key_prefix: str = "md"):
     content = normalize_latex_for_streamlit(content or "")
     st.markdown(content)
-    for alt, url in _IMG_MD_RE.findall(content or ""):
+    for img_idx, (alt, url) in enumerate(_IMG_MD_RE.findall(content or "")):
         url = url.strip()
         label = alt or "image"
         try:
@@ -4216,12 +4390,13 @@ def render_downloadable_markdown_images(content: str):
                 header, b64 = url.split(",", 1)
                 ext = header.split("/")[1].split(";")[0]
                 img_bytes = _b64.b64decode(b64)
+                url_hash = hashlib.md5(url.encode("utf-8", errors="ignore")).hexdigest()[:10]
                 st.download_button(
                     f"⬇️ Download {label}",
                     data=img_bytes,
                     file_name=f"{label}.{ext}",
                     mime=header.split(";")[0].split(":")[1],
-                    key=f"dl_img_{abs(hash(url))}",
+                    key=f"dl_img_{key_prefix}_{img_idx}_{url_hash}",
                 )
             elif url.startswith(("http://", "https://")):
                 st.markdown(f"[⬇️ Download {label}]({url})")
@@ -4383,7 +4558,7 @@ for idx, msg in enumerate(st.session_state.messages):
         )
         st.markdown(role_marker, unsafe_allow_html=True)
         if msg.get("attachments"):
-            render_attachments(msg["attachments"])
+            render_attachments(msg["attachments"], key_prefix=f"hist_{idx}")
         elif msg.get("attachment_names"):
             st.caption(f"📎 Previously attached: **{', '.join(msg['attachment_names'])}**")
         if msg.get("generated_image_bytes"):
@@ -4404,7 +4579,7 @@ for idx, msg in enumerate(st.session_state.messages):
                 f"🎨 *Previously generated image — bytes not stored.* "
                 f"Prompt: `{str(msg['generated_image_prompt'])[:140]}`"
             )
-        render_downloadable_markdown_images(msg["content"])
+        render_downloadable_markdown_images(msg["content"], key_prefix=f"hist_{idx}")
         if msg["role"] == "assistant":
             if msg.get("code_runs"):
                 render_code_runs(msg["code_runs"])
@@ -4513,7 +4688,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                 with st.chat_message("user", avatar="🧑‍💻"):
                     st.markdown("<div class='ngai-message-label ngai-user-marker'>YOU</div>", unsafe_allow_html=True)
                     if attachments:
-                        render_attachments(attachments)
+                        render_attachments(attachments, key_prefix=f"live_{len(st.session_state.messages)}")
                     st.markdown(user_text)
 
             with st.chat_message("assistant", avatar="⚡"):
@@ -4607,7 +4782,16 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                     ):
                         img_limit_msg = reserve_image_slot(visitor_id, using_only_own_provider)
                         if img_limit_msg:
-                            st.warning(img_limit_msg)
+                            st.session_state.messages.append({
+                                "role": "assistant",
+                                "content": f"⚠️ {img_limit_msg}",
+                                "badge": "🎨 Next Gen AI Image • Limit reached",
+                                "engine_used": "Next Gen AI Image",
+                                "brand_tier": "image",
+                                "truncated": False,
+                            })
+                            queue_browser_save()
+                            st.rerun()
                         else:
                             placeholder.markdown("🎨 *Generating image with Next Gen AI Image...*")
                             try:
@@ -4704,11 +4888,16 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                         cont_flag = is_continue_mode or (part_num > 1)
                         meta_out["truncated"] = False
 
-                        working_msgs = (
-                            st.session_state.messages
-                            if (not cont_flag or (is_continue_mode and part_num == 1))
-                            else st.session_state.messages + [{"role": "assistant", "content": accumulated_reply}]
-                        )
+                        if not cont_flag or (is_continue_mode and part_num == 1):
+                            working_msgs = st.session_state.messages
+                        elif is_continue_mode:
+                            working_msgs = st.session_state.messages[:-1] + [
+                                {"role": "assistant", "content": accumulated_reply}
+                            ]
+                        else:
+                            working_msgs = st.session_state.messages + [
+                                {"role": "assistant", "content": accumulated_reply}
+                            ]
                         if multimodal_context and part_num == 1 and not is_continue_mode:
                             working_msgs = inject_multimodal_context(working_msgs, multimodal_context)
 
@@ -4791,6 +4980,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                     else:
                                         groq_failed = True
 
+                                    cf_failed = False
                                     if (
                                         (groq_failed or not strip_leaked_tool_tags(part_text))
                                         and cf_client
@@ -4799,29 +4989,32 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                         and not is_continue_mode
                                     ):
                                         part_text = ""
-                                        sources_found.clear()
                                         meta_out["fallback_note"] = "Flagship engines busy; served by Flagship Pro (Cloud Fallback)."
                                         cf_msgs = build_openai_messages(
                                             working_msgs, full_sys_prompt,
                                             web_briefing=web_briefing, sandbox_report=sandbox_report,
                                             blueprint_notes=blueprint_notes, compact_history=True,
                                         )
-                                        for ev_type, payload in stream_cloudflare_deep(
-                                            cf_client, cf_msgs, thinking_choice, placeholder, meta_out
-                                        ):
-                                            if ev_type == "reset":
-                                                part_text = ""
-                                            elif ev_type == "chunk":
-                                                part_text += payload
-                                                placeholder.markdown(part_text + " ▌")
-                                    elif (
-                                        (groq_failed or not strip_leaked_tool_tags(part_text))
+                                        try:
+                                            for ev_type, payload in stream_cloudflare_deep(
+                                                cf_client, cf_msgs, thinking_choice, placeholder, meta_out
+                                            ):
+                                                if ev_type == "reset":
+                                                    part_text = ""
+                                                elif ev_type == "chunk":
+                                                    part_text += payload
+                                                    placeholder.markdown(part_text + " ▌")
+                                        except Exception as cf_err:
+                                            cf_failed = True
+                                            st.session_state.last_engine_diag += " | Cloud fallback issue -> " + sanitize_public_diagnostic(format_short_err(cf_err))
+
+                                    if (
+                                        not strip_leaked_tool_tags(part_text)
                                         and gemini_is_ready(gemini_client, using_own_key)
                                         and part_num == 1
                                         and not is_continue_mode
                                     ):
                                         part_text = ""
-                                        sources_found.clear()
                                         meta_out["fallback_note"] = "Flagship engines busy; served by Flash (Backup)."
                                         contents = build_gemini_contents(working_msgs, web_briefing=(web_briefing if not cont_flag else ""))
                                         for ev_type, payload in stream_gemini_flash(
@@ -4841,7 +5034,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                             elif ev_type == "chunk":
                                                 part_text += payload
                                                 placeholder.markdown(part_text + " ▌")
-                                    elif groq_failed and not part_text.strip():
+                                    elif (groq_failed or cf_failed) and not strip_leaked_tool_tags(part_text):
                                         raise
 
                             elif is_deep_choice and groq_client:
@@ -4880,10 +5073,29 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                             prefix = (accumulated_reply) if (accumulated_reply and part_num > 1) else ""
                                             placeholder.markdown(prefix + part_text + " ▌")
                                 except Exception as grq_err:
-                                    if gemini_is_ready(gemini_client, using_own_key) and part_num == 1 and not is_continue_mode:
+                                    st.session_state.last_engine_diag = "Flagship route issue -> " + sanitize_public_diagnostic(format_short_err(grq_err))
+                                    if cf_client and cloudflare_is_ready() and part_num == 1 and not is_continue_mode:
                                         part_text = ""
-                                        sources_found.clear()
-                                        st.session_state.last_engine_diag = "Flagship route issue -> " + sanitize_public_diagnostic(format_short_err(grq_err))
+                                        meta_out["fallback_note"] = "Flagship busy; served by Flagship Pro (Cloud Fallback)."
+                                        cf_msgs = build_openai_messages(
+                                            working_msgs, full_sys_prompt,
+                                            web_briefing=web_briefing, sandbox_report=sandbox_report,
+                                            blueprint_notes=blueprint_notes, compact_history=True,
+                                        )
+                                        try:
+                                            for ev_type, payload in stream_cloudflare_deep(
+                                                cf_client, cf_msgs, thinking_choice, placeholder, meta_out
+                                            ):
+                                                if ev_type == "reset":
+                                                    part_text = ""
+                                                elif ev_type == "chunk":
+                                                    part_text += payload
+                                                    placeholder.markdown(part_text + " ▌")
+                                        except Exception as cf_err:
+                                            st.session_state.last_engine_diag += " | Cloud fallback issue -> " + sanitize_public_diagnostic(format_short_err(cf_err))
+
+                                    if not strip_leaked_tool_tags(part_text) and gemini_is_ready(gemini_client, using_own_key) and part_num == 1 and not is_continue_mode:
+                                        part_text = ""
                                         meta_out["fallback_note"] = "Flagship busy; served by Flash (Backup)."
                                         contents = build_gemini_contents(working_msgs, web_briefing=(web_briefing if not cont_flag else ""))
                                         for ev_type, payload in stream_gemini_flash(
@@ -4903,7 +5115,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                             elif ev_type == "chunk":
                                                 part_text += payload
                                                 placeholder.markdown(part_text + " ▌")
-                                    else:
+                                    elif not strip_leaked_tool_tags(part_text):
                                         raise
 
                             else:
@@ -4948,11 +5160,11 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                                 placeholder.markdown(prefix + part_text + " ▌")
                                         used_flash_gemini = True
                                     except Exception as gem_err:
-                                        if not groq_client and not or_client:
+                                        if not groq_client and not or_client and not (cf_client and cloudflare_is_ready()):
                                             raise
                                         web_diags.append(f"Flash primary quota/err: {format_short_err(gem_err)}")
 
-                                if not used_flash_gemini and not turn_has_binary:
+                                if not used_flash_gemini and (not turn_has_binary or bool(multimodal_context)):
                                     part_text = ""
                                     fb_web = ""
                                     if use_web and not cont_flag:
@@ -4999,14 +5211,40 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                         except Exception as g_fb_err:
                                             web_diags.append(f"Flash Backup (Groq): {format_short_err(g_fb_err)}")
 
+                                    or_ok = False
                                     if not groq_ok and or_client:
                                         part_text = ""
-                                        for ev_type, payload in stream_openrouter_deep(
-                                            or_client,
+                                        try:
+                                            for ev_type, payload in stream_openrouter_deep(
+                                                or_client,
+                                                fb_msgs,
+                                                thinking_choice,
+                                                placeholder,
+                                                accumulated_reply,
+                                                meta_out,
+                                            ):
+                                                if ev_type == "reset":
+                                                    part_text = ""
+                                                elif ev_type == "chunk":
+                                                    part_text += payload
+                                                    prefix = (accumulated_reply) if (accumulated_reply and part_num > 1) else ""
+                                                    placeholder.markdown(prefix + part_text + " ▌")
+                                            or_ok = bool(strip_leaked_tool_tags(part_text))
+                                            if or_ok:
+                                                first_latency = meta_out.get("first_token_latency_s")
+                                                latency_label = f" • first text {first_latency}s" if isinstance(first_latency, (int, float)) else ""
+                                                meta_out["badge"] = f"⚡ Flash (Backup) • {thinking_choice}{latency_label}"
+                                                meta_out["brand_tier"] = "flash"
+                                        except Exception as or_fb_err:
+                                            web_diags.append(f"Flash Backup (OpenRouter): {format_short_err(or_fb_err)}")
+
+                                    if not groq_ok and not or_ok and cf_client and cloudflare_is_ready():
+                                        part_text = ""
+                                        for ev_type, payload in stream_cloudflare_deep(
+                                            cf_client,
                                             fb_msgs,
                                             thinking_choice,
                                             placeholder,
-                                            accumulated_reply,
                                             meta_out,
                                         ):
                                             if ev_type == "reset":
@@ -5151,6 +5389,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                     using_own_key,
                                     placeholder,
                                     original_model=meta_out.get("provider_model", ""),
+                                    cf_client=cf_client,
                                 )
                                 if not revised:
                                     break
@@ -5203,6 +5442,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                                     or_client,
                                     groq_client,
                                     using_own_key=using_own_key,
+                                    cf_client=cf_client,
                                 )
                                 review_two = apply_deterministic_review_gate(review_two, deterministic_audit)
                                 if review_two["verdict"] == "PASS":
@@ -5425,6 +5665,7 @@ with st.sidebar:
         st.session_state.summarized_upto = 0
         st.session_state.last_engine_diag = ""
         st.session_state.gemini_cooldown_until = 0.0
+        st.session_state.gemini_model_cooldowns = {}
         st.session_state.pop("pending_prompt", None)
         st.session_state.pop("retry_last", None)
         st.session_state.pop("continue_last", None)
