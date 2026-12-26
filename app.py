@@ -471,7 +471,7 @@ if "web_access_widget" not in st.session_state:
 if "code_exec_widget" not in st.session_state:
     st.session_state.code_exec_widget = False
 if "smart_review_widget" not in st.session_state:
-    st.session_state.smart_review_widget = True
+    st.session_state.smart_review_widget = False
 if "agentic_openrouter_search_widget" not in st.session_state:
     st.session_state.agentic_openrouter_search_widget = False
 if "custom_api_key" not in st.session_state:
@@ -5423,7 +5423,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                             and thinking_choice == "High"
                             and complex_flag
                             and meta_out.get("brand_tier") in ("ultra", "pro", "flagship")
-                            and not st.session_state.get("smart_review_widget", True)
+                            and False  # Disabled so turning Smart Review OFF skips all post-generation audits
                             and gemini_is_ready(gemini_client, using_own_key)
                             and not meta_out.get("truncated")
                         ):
@@ -5451,7 +5451,7 @@ if user_text or uploaded_files or is_retry_mode or is_continue_mode:
                     qa_note = ""
                     review_started_at = time.time()
                     review_was_run = False
-                    smart_review_enabled = bool(st.session_state.get("smart_review_widget", True))
+                    smart_review_enabled = bool(st.session_state.get("smart_review_widget", False))
                     if (
                         accumulated_reply.strip()
                         and smart_review_enabled
