@@ -1185,11 +1185,33 @@ def needs_image_generation(user_text: str) -> bool:
     text = (user_text or "").strip().lower()
     if not text or len(text) > 600:
         return False
-    if re.search(r"\b(analyze|describe|read|ocr|explain|what is in|who is in)\b.*\b(image|picture|photo|screenshot)\b", text):
+    # Never hijack questions about an existing image, how-to questions, or coding/tech prompts.
+    if re.match(r"^\s*(why|how|what|who|where|when|did|does|do|is|are|was|were)\b", text):
         return False
+    if re.search(
+        r"\b(analyze|describe|read|ocr|explain|fact[- ]?check|verify|inspect|review|critique)\b",
+        text,
+    ):
+        return False
+    if re.search(
+        r"\b(python|javascript|typescript|java|c\+\+|rust|html|css|sql|react|pillow|pil|opencv|"
+        r"matplotlib|svg|script|code|function|class|library|tutorial|algorithm|api|docker|"
+        r"container|kubernetes|iso|disk|firmware)\b",
+        text,
+    ):
+        return False
+    if re.search(r"\b(in|about|of|from)\s+(that|this|the\s+previous|the\s+above)\s+(image|picture|photo|drawing|illustration)\b", text):
+        return False
+    visual_nouns = r"(?:image|picture|pic|photo|photograph|illustration|artwork|art|logo|wallpaper|poster|drawing|portrait|painting|sketch|icon|avatar|banner)"
+    # Strong generation verbs allow a short descriptive phrase before the visual noun.
+    if re.search(
+        rf"\b(?:generate|draw|paint|render|sketch|illustrate|imagine)\s+(?:(?:me|us)\s+)?(?:(?:a|an|the|some)\s+)?(?:[a-z0-9'-]+\s+){{0,5}}{visual_nouns}\b",
+        text,
+    ):
+        return True
+    # Ambiguous verbs (create/make/design) require an indefinite article ("a/an/some"), not "the/that/this".
     return bool(re.search(
-        r"\b(generate|draw|create|make|paint|design|render|imagine)\b.*\b(image|picture|photo|illustration|logo|wallpaper|poster|art|drawing)\b|"
-        r"\b(image|picture|photo|illustration|logo|wallpaper|poster|art|drawing)\b.*\b(generate|draw|create|make|paint|render)\b",
+        rf"\b(?:create|make|design)\s+(?:(?:me|us)\s+)?(?:a|an|some)\s+(?:[a-z0-9'-]+\s+){{0,5}}{visual_nouns}\b",
         text,
     ))
 
@@ -1814,9 +1836,19 @@ def extract_weather_location(user_text: str) -> str:
         r"\b([A-Za-z][A-Za-z .,'-]{1,50})\s+weather\b",
     )
     stop_place_values = {
-        "here", "there", "me", "my area", "my location", "near me", "around me", "home",
-        "today", "tonight", "tomorrow", "yesterday", "this week", "next week", "this weekend",
-        "next weekend", "the weekend", "the week", "the next few days",
+        "here", "there", "me", "us", "you", "my area", "my location", "my city", "my town",
+        "near me", "around me", "home", "outside", "local", "locally", "like", "report",
+        "update", "updates", "alert", "alerts", "warning", "warnings", "news", "app", "data",
+        "info", "today", "tonight", "tomorrow", "yesterday", "this week", "next week",
+        "this weekend", "next weekend", "the weekend", "the week", "the next few days",
+        "the", "a", "an", "this", "that", "it", "be", "is", "was", "will", "looking", "doing",
+        "going", "supposed", "expected", "right", "now", "currently", "current", "live",
+    }
+    non_place_tokens = {
+        "what", "whats", "what's", "how", "hows", "how's", "tell", "give", "show", "check",
+        "get", "like", "going", "supposed", "looking", "doing", "expected", "outside",
+        "will", "would", "could", "should", "want", "need", "know", "is", "are", "was",
+        "were", "be", "been", "local", "live", "report", "update", "updates",
     }
     for pattern in patterns:
         match = re.search(pattern, text, flags=re.IGNORECASE)
@@ -1829,12 +1861,25 @@ def extract_weather_location(user_text: str) -> str:
             maxsplit=1,
             flags=re.IGNORECASE,
         )[0]
+        candidate = re.sub(
+            r"^(?:(?:what(?:'s|\s+is)|how(?:'s|\s+is)|tell\s+me|give\s+me|show\s+me|check|get)\s+)?"
+            r"(?:the|my|our|a|an|local|live|current|today's|todays|tomorrow's|tomorrows)\s+",
+            "",
+            candidate.strip(),
+            flags=re.IGNORECASE,
+        )
         candidate = re.sub(r"\s+", " ", candidate).strip(" ,.-?!")
         candidate = re.sub(r"\s+(?:for\s+)?(?:today|tonight|tomorrow|yesterday|\d+\s+(?:hours?|days?)).*$", "", candidate, flags=re.IGNORECASE).strip()
-        if candidate.lower() in stop_place_values or candidate.lower() in {"what is the", "what's the", "how is the", "how's the", "what is", "what's", "how is", "how's"} or candidate.lower().startswith(("what is the ", "what's the ", "how is the ", "how's the ")):
+        cand_lower = candidate.lower()
+        words = re.findall(r"[a-z']+", cand_lower)
+        if (
+            not candidate
+            or len(candidate) < 2
+            or cand_lower in stop_place_values
+            or any(w in non_place_tokens for w in words)
+        ):
             continue
-        if len(candidate) >= 2:
-            return candidate[:70]
+        return candidate[:70]
     return ""
 
 
@@ -2319,6 +2364,8 @@ def _build_live_search_planner_prompt(user_text: str, conversation_context: str 
         "treat it as requiring live verification when it involves current/public facts; use the attached perception text as context. "
         "If the user is asking a follow-up about the previous assistant message, generated image, or conversation context "
         "(for example 'Why a women image?' after an image was generated), do NOT search the web — answer from conversation context. "
+        "If the user asks for current/local weather or local time without naming any city or place (and no location appears in recent conversation context), "
+        "return {\"search\":false,\"queries\":[]} so the assistant can ask which location they mean instead of searching a random city. "
         "Preserve the user's exact entities AND event/action intent. Never turn an outage question into a "
         "biography, true-crime, or dictionary query because of an incidental keyword overlap. Prefer official "
         "sources for institutional status and primary sources for announcements. Use a suitable recency window. "
@@ -2613,6 +2660,24 @@ def fetch_web_briefing_for_deep(
     # planner LLM failed AND the prompt has an explicit temporal/lookup trigger.
     planner_unavailable = planner_failed
     raw_user_prompt = (user_text or "").split("\n\n[ATTACHED IMAGE/DOCUMENT PERCEPTION", 1)[0]
+    weather_without_location = (
+        is_weather_request(raw_user_prompt)
+        and not urls
+        and not extract_weather_location(raw_user_prompt)
+        and not any(extract_weather_location(q) for q in (model_queries or []))
+        and not re.search(
+            r"\b(news|world|global|hurricane|cyclone|typhoon|tornado|climate|explain|what causes|why does|how does)\b",
+            raw_user_prompt,
+            re.IGNORECASE,
+        )
+    )
+    if weather_without_location:
+        diag_out.append("Weather request had no explicit city or location; skipped search so the assistant can ask.")
+        return (
+            "[LIVE WEATHER CHECK]: The user asked about weather without naming a city or location, "
+            "and no location was found in recent conversation. Do NOT guess a city or country; "
+            "briefly ask which city or location they want the weather for."
+        )
     explicit_trigger = bool(_EXPLICIT_SEARCH_TRIGGER.search(raw_user_prompt) or is_weather_request(raw_user_prompt))
     fallback_via_trigger = bool(planner_unavailable and explicit_trigger)
     should_run_fallback = bool(model_queries) or bool(urls) or fallback_via_trigger
